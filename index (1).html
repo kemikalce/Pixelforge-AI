@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14161a">
+<title>PIXELFORGE AI</title>
+<style>
+:root{--bg:#14161a;--panel:#1d2025;--line:#2c3038;--ink:#eceae4;--dim:#9a9ea8;--brass:#d2a45a;--bad:#e5766b;--ok:#7fc29b;
+--font:"Avenir Next","Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:var(--bg);color:var(--ink);font-family:var(--font);-webkit-tap-highlight-color:transparent}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+header{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;border-bottom:1px solid var(--line)}
+.brand{font-weight:700;letter-spacing:.04em;font-size:1rem}
+.brand span{color:var(--brass)}
+.ver{font-size:.75rem;color:var(--dim)}
+main{flex:1;min-height:0;display:flex;flex-direction:column;max-width:1100px;width:100%;margin:0 auto}
+.stage{position:relative;flex:1;min-height:0;background:#000;display:flex;align-items:center;justify-content:center;overflow:hidden}
+video,#shot{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain;background:#000}
+video.mirror{transform:scaleX(-1)}
+#shot{display:none}
+.badge{position:absolute;left:12px;top:12px;background:rgba(20,22,26,.82);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:.78rem;line-height:1.4;backdrop-filter:blur(6px)}
+.badge b{color:var(--brass);font-weight:600}
+.msg{position:absolute;inset:0;display:none;flex-direction:column;gap:12px;align-items:center;justify-content:center;text-align:center;padding:24px;background:rgba(20,22,26,.94)}
+.msg.show{display:flex}
+.msg h2{font-size:1.15rem}
+.msg p{color:var(--dim);max-width:34ch;line-height:1.5;font-size:.92rem}
+.controls{display:flex;align-items:center;justify-content:space-between;padding:14px 22px;gap:12px}
+.side{width:64px;height:64px;display:flex;align-items:center;justify-content:center}
+button{font:inherit;color:var(--ink);cursor:pointer}
+button:focus-visible{outline:2px solid var(--brass);outline-offset:3px}
+.icon{width:52px;height:52px;border-radius:50%;border:1px solid var(--line);background:var(--panel);display:flex;align-items:center;justify-content:center}
+.icon:disabled{opacity:.4;cursor:default}
+.icon svg{width:24px;height:24px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.shutter{width:78px;height:78px;border-radius:50%;border:3px solid var(--ink);background:transparent;padding:5px}
+.shutter i{display:block;width:100%;height:100%;border-radius:50%;background:var(--ink);transition:transform .08s}
+.shutter:active i{transform:scale(.88)}
+.shutter:disabled{opacity:.35}
+.btn{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:12px 18px;font-weight:600}
+.btn.primary{background:var(--brass);color:#1a1408;border-color:var(--brass)}
+.review{display:none;gap:10px;padding:14px 16px;justify-content:center;flex-wrap:wrap}
+.strip{display:flex;gap:8px;padding:0 16px 10px;overflow-x:auto;min-height:0}
+.strip:empty{display:none}
+.strip img{height:54px;width:54px;object-fit:cover;border-radius:8px;border:1px solid var(--line);cursor:pointer;flex:none}
+.strip img.on{border-color:var(--brass)}
+.info{display:none;padding:10px 16px 14px;font-size:.82rem;color:var(--dim);line-height:1.6;border-top:1px solid var(--line)}
+.info dl{display:grid;grid-template-columns:auto 1fr;gap:2px 14px}
+.info dt{color:var(--dim)}.info dd{color:var(--ink);word-break:break-word}
+.reviewing .controls{display:none}.reviewing .review{display:flex}.reviewing video{display:none}.reviewing #shot{display:block}
+@media (min-width:800px){main{padding:14px}.stage{border-radius:14px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">PIXEL<span>FORGE</span> AI</div>
+  <div class="ver">v0.1 camera foundation</div>
+</header>
+<main id="app">
+  <div class="stage">
+    <video id="video" playsinline muted autoplay></video>
+    <img id="shot" alt="Captured photograph">
+    <div class="badge" id="badge">Camera off</div>
+    <div class="msg" id="msg" role="alert"><h2 id="msgTitle"></h2><p id="msgText"></p><button class="btn primary" id="msgBtn">Try again</button></div>
+  </div>
+  <div class="strip" id="strip"></div>
+  <div class="controls">
+    <div class="side"><button class="icon" id="infoBtn" aria-label="Camera details"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.01"/></svg></button></div>
+    <button class="shutter" id="shutter" aria-label="Take photo" disabled><i></i></button>
+    <div class="side"><button class="icon" id="flip" aria-label="Switch camera" disabled><svg viewBox="0 0 24 24"><path d="M4 8h12l-3-3M20 16H8l3 3"/></svg></button></div>
+  </div>
+  <div class="review">
+    <button class="btn" id="retake">Retake</button>
+    <select class="btn" id="fmt" aria-label="File format"><option value="jpeg">JPEG (smaller)</option><option value="png">PNG (lossless, large)</option></select>
+    <button class="btn primary" id="download">Download original</button>
+  </div>
+  <div class="info" id="info"></div>
+</main>
+
+<script>
+"use strict";
+/* ===== Camera Engine: owns the MediaStream. One stream at a time. ===== */
+const CameraEngine = (() => {
+  let stream = null, facing = "environment", token = 0;
+  const ladder = { width: { ideal: 3840 }, height: { ideal: 2160 } };
+
+  function stop() {
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  }
+  async function start(video, mode) {
+    const my = ++token;           // newest call wins; older ones release what they got
+    stop();
+    video.srcObject = null;
+    if (mode) facing = mode;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+      throw Object.assign(new Error("unsupported"), { code: "unsupported" });
+    if (!window.isSecureContext)
+      throw Object.assign(new Error("insecure"), { code: "insecure" });
+    const attempts = [
+      { facingMode: { exact: facing }, ...ladder },
+      { facingMode: { exact: facing } },
+      { facingMode: { ideal: facing }, ...ladder },
+      { facingMode: { ideal: facing } }
+    ];
+    let s = null, lastErr = null;
+    for (const v of attempts) {
+      try { s = await navigator.mediaDevices.getUserMedia({ audio: false, video: v }); break; }
+      catch (e) {
+        lastErr = e;
+        if (!["OverconstrainedError", "ConstraintNotSatisfiedError", "NotFoundError", "AbortError"].includes(e.name)) throw e;
+      }
+    }
+    if (!s) throw lastErr || new Error("No camera could be opened.");
+    // If the browser handed back the wrong-facing camera, pick one by label/deviceId.
+    const got = s.getVideoTracks()[0].getSettings().facingMode;
+    if (got && got !== facing) {
+      try {
+        const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
+        const re = facing === "environment" ? /back|rear|environment/i : /front|user|selfie/i;
+        const pick = devs.find(d => re.test(d.label));
+        if (pick) {
+          s.getTracks().forEach(t => t.stop());
+          s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { deviceId: { exact: pick.deviceId }, ...ladder } });
+        }
+      } catch (e) { console.warn("deviceId fallback failed:", e); }
+    }
+    if (my !== token) { s.getTracks().forEach(t => t.stop()); throw Object.assign(new Error("superseded"), { code: "superseded" }); }
+    stream = s;
+    video.srcObject = s;
+    await video.play().catch(() => {});
+    return describe(video);
+  }
+  function describe(video) {
+    const track = stream && stream.getVideoTracks()[0];
+    if (!track) return null;
+    const st = track.getSettings ? track.getSettings() : {};
+    const cap = track.getCapabilities ? track.getCapabilities() : {};
+    return {
+      label: track.label || "Unknown camera",
+      facing: st.facingMode || facing,
+      width: st.width || video.videoWidth, height: st.height || video.videoHeight,
+      frameRate: st.frameRate,
+      maxWidth: cap.width && cap.width.max, maxHeight: cap.height && cap.height.max,
+      maxFps: cap.frameRate && cap.frameRate.max,
+      requested: "3840×2160 (best effort)"
+    };
+  }
+  return { start, stop, get facing() { return facing; }, get active() { return !!stream; } };
+})();
+
+/* ===== Capture Engine: grabs a full-size frame via Canvas. ===== */
+const CaptureEngine = {
+  grab(video) {
+    const w = video.videoWidth, h = video.videoHeight;
+    if (!w || !h) throw new Error("No video frame available yet.");
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    c.getContext("2d").drawImage(video, 0, 0, w, h);   // native size, no scaling, no mirroring
+    return c;
+  }
+};
+
+/* ===== Image Processing Engine: pass-through in v0.1 (no processing applied). ===== */
+const ProcessingEngine = { process(canvas) { return canvas; } };
+
+/* ===== AI Enhancement Engine: not implemented in v0.1. ===== */
+const AIEnhancementEngine = { available: false };
+
+/* ===== Export Engine: original capture as high-quality JPEG (default) or lossless PNG. ===== */
+const ExportEngine = {
+  toBlob(canvas, fmt) {
+    const png = fmt === "png";
+    return new Promise((res, rej) => canvas.toBlob(b => b ? res(b) : rej(new Error("Could not encode image.")),
+      png ? "image/png" : "image/jpeg", png ? undefined : 0.95));
+  },
+  async download(canvas, name, fmt) {
+    const blob = await this.toBlob(canvas, fmt);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+};
+
+/* ===== UI controller ===== */
+const $ = id => document.getElementById(id);
+const els = { app: $("app"), video: $("video"), shot: $("shot"), badge: $("badge"), msg: $("msg"), msgTitle: $("msgTitle"),
+  msgText: $("msgText"), shutter: $("shutter"), flip: $("flip"), info: $("info"), strip: $("strip") };
+let camInfo = null, current = null, shotUrl = null, taken = [];
+const MAX_THUMBS = 8;
+
+function showMsg(title, text, retry = true) {
+  els.msgTitle.textContent = title; els.msgText.textContent = text;
+  $("msgBtn").style.display = retry ? "" : "none";
+  els.msg.classList.add("show");
+}
+function hideMsg() { els.msg.classList.remove("show"); }
+
+function renderBadge() {
+  if (!camInfo) { els.badge.textContent = "Camera off"; return; }
+  els.badge.innerHTML = "Live preview <b>" + camInfo.width + "×" + camInfo.height + "</b>" +
+    (camInfo.frameRate ? " · " + Math.round(camInfo.frameRate) + " fps" : "");
+}
+function renderInfo(shot) {
+  const rows = [];
+  if (camInfo) {
+    rows.push(["Camera", camInfo.label], ["Facing", camInfo.facing],
+      ["Requested", camInfo.requested], ["Delivered", camInfo.width + "×" + camInfo.height]);
+    if (camInfo.maxWidth) rows.push(["Max reported", camInfo.maxWidth + "×" + camInfo.maxHeight]);
+    if (camInfo.maxFps) rows.push(["Max fps", Math.round(camInfo.maxFps)]);
+  }
+  if (shot) rows.push(["Captured image", shot.width + "×" + shot.height + " px (camera capture, not upscaled)"]);
+  rows.push(["AI enhancement", "Not available in v0.1"]);
+  els.info.innerHTML = "<dl>" + rows.map(r => "<dt>" + r[0] + "</dt><dd></dd>").join("") + "</dl>";
+  els.info.querySelectorAll("dd").forEach((dd, i) => dd.textContent = rows[i][1]);
+}
+
+function errorFor(e) {
+  switch (e.code || e.name) {
+    case "NotAllowedError": case "SecurityError":
+      return ["Camera access is blocked", "Allow camera access for this site in your browser settings, then try again."];
+    case "NotFoundError": case "DevicesNotFoundError":
+      return ["No camera found", "Connect a camera or try another device."];
+    case "NotReadableError": case "TrackStartError":
+      return ["Camera is in use", "Close other apps or tabs using the camera, then try again."];
+    case "insecure":
+      return ["Secure connection required", "Open this page over HTTPS (GitHub Pages does this automatically) or localhost.", false];
+    case "unsupported":
+      return ["Camera not supported", "This browser can't access cameras. Try a current version of Chrome, Edge, Firefox or Safari.", false];
+    default:
+      return ["Couldn't start the camera", (e.message || "Unknown error") + ""];
+  }
+}
+
+async function startCamera(mode) {
+  els.shutter.disabled = els.flip.disabled = true;
+  hideMsg();
+  try {
+    camInfo = await CameraEngine.start(els.video, mode);
+    els.video.classList.toggle("mirror", CameraEngine.facing === "user" && !(camInfo.facing && camInfo.facing !== "user"));
+    renderBadge(); renderInfo();
+    els.shutter.disabled = els.flip.disabled = false;
+  } catch (e) {
+    if (e.code === "superseded") return;
+    camInfo = null; renderBadge();
+    const [t, m, retry] = errorFor(e);
+    showMsg(t, m, retry !== false);
+    console.warn("Camera error:", e);
+  }
+}
+
+function showShot(canvas) {
+  current = canvas;
+  if (shotUrl) URL.revokeObjectURL(shotUrl);
+  canvas.toBlob(b => {
+    shotUrl = URL.createObjectURL(b);
+    els.shot.src = shotUrl;
+    addThumb(b, canvas);
+  }, "image/jpeg", 0.9);
+  els.app.classList.add("reviewing");
+  els.badge.innerHTML = "Captured <b>" + canvas.width + "×" + canvas.height + "</b> px";
+  renderInfo(canvas);
+}
+function addThumb(blob, canvas) {
+  const url = URL.createObjectURL(blob);
+  const img = new Image(); img.src = url; img.alt = "Previous capture";
+  img.onclick = () => { current = canvas; els.shot.src = url; els.app.classList.add("reviewing");
+    els.badge.innerHTML = "Captured <b>" + canvas.width + "×" + canvas.height + "</b> px"; renderInfo(canvas); };
+  taken.unshift({ url, canvas }); els.strip.prepend(img);
+  while (taken.length > MAX_THUMBS) { const o = taken.pop(); URL.revokeObjectURL(o.url); els.strip.lastChild.remove(); }
+}
+function retake() {
+  els.app.classList.remove("reviewing"); current = null;
+  renderBadge(); renderInfo();
+  if (!CameraEngine.active) startCamera();
+}
+
+els.shutter.onclick = () => {
+  try { showShot(ProcessingEngine.process(CaptureEngine.grab(els.video))); }
+  catch (e) { showMsg("Capture failed", e.message, false); setTimeout(hideMsg, 2500); }
+};
+els.flip.onclick = () => startCamera(CameraEngine.facing === "user" ? "environment" : "user");
+$("retake").onclick = retake;
+$("msgBtn").onclick = () => startCamera();
+$("infoBtn").onclick = () => { els.info.style.display = els.info.style.display === "block" ? "none" : "block"; };
+$("download").onclick = async () => {
+  if (!current) return;
+  const fmt = $("fmt").value;
+  try { await ExportEngine.download(current, "pixelforge-" + current.width + "x" + current.height + "-" + Date.now() + (fmt === "png" ? ".png" : ".jpg"), fmt); }
+  catch (e) { showMsg("Download failed", e.message, false); setTimeout(hideMsg, 2500); }
+};
+
+/* Release the camera when the page is hidden; resume when it returns. */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { CameraEngine.stop(); els.shutter.disabled = els.flip.disabled = true; }
+  else if (!els.app.classList.contains("reviewing")) startCamera();
+});
+window.addEventListener("pagehide", () => CameraEngine.stop());
+
+startCamera("environment");
+</script>
+</body>
+</html>
