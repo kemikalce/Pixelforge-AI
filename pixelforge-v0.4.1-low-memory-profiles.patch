@@ -1,0 +1,2034 @@
+From ef30276c816393336ae8055174ee14145403a52d Mon Sep 17 00:00:00 2001
+From: PixelForge dev <dev@pixelforge.invalid>
+Date: Sat, 12 Dec 2026 09:56:26 +0000
+Subject: [PATCH] v0.4.1: adaptive low-memory profiles, staged errors, lighter
+ WASM runtime, tests
+
+- memory-profile.js: itemised estimator (same formula/budgets), profiles 512/800/1024/1600/full, failure memory
+- tile-core.mjs: shared tile maths (unchanged behaviour)
+- worker: reuse canvas/input buffer, drop model bytes, WASM-only ORT bundle, staged errors, diagnostics
+- UI: profile selector, backend selector, diagnostics, specific error messages
+- tests: unit, ORT WASM end-to-end (stand-in model), jsdom UI
+---
+ ai-enhancement-worker.js     | 236 +++++++---------
+ ai-enhancement.js            | 197 +++++++++----
+ docs/v0.4.1-report.md        |  35 +++
+ docs/v0.4.1-test-output.txt  |  67 +++++
+ index.html                   |  11 +-
+ memory-profile.js            | 104 +++++++
+ tests/.gitignore             |   1 +
+ tests/fixtures/nn4x-160.onnx | Bin 0 -> 267 bytes
+ tests/harness.mjs            |   6 +
+ tests/ort-wasm.test.mjs      |  76 +++++
+ tests/package-lock.json      | 525 +++++++++++++++++++++++++++++++++++
+ tests/package.json           |  12 +
+ tests/ui.test.mjs            | 141 ++++++++++
+ tests/unit.test.mjs          | 147 ++++++++++
+ tile-core.mjs                | 107 +++++++
+ 15 files changed, 1467 insertions(+), 198 deletions(-)
+ create mode 100644 docs/v0.4.1-report.md
+ create mode 100644 docs/v0.4.1-test-output.txt
+ create mode 100644 memory-profile.js
+ create mode 100644 tests/.gitignore
+ create mode 100644 tests/fixtures/nn4x-160.onnx
+ create mode 100644 tests/harness.mjs
+ create mode 100644 tests/ort-wasm.test.mjs
+ create mode 100644 tests/package-lock.json
+ create mode 100644 tests/package.json
+ create mode 100644 tests/ui.test.mjs
+ create mode 100644 tests/unit.test.mjs
+ create mode 100644 tile-core.mjs
+
+diff --git a/ai-enhancement-worker.js b/ai-enhancement-worker.js
+index 5aaaa0a..fd90621 100644
+--- a/ai-enhancement-worker.js
++++ b/ai-enhancement-worker.js
+@@ -1,52 +1,55 @@
+-import * as ort from "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/ort.webgpu.bundle.min.mjs";
++// PIXELFORGE AI v0.4.1 — Real-ESRGAN worker. Tile maths live in tile-core.mjs (shared with the Node tests).
++import { PATCH, planTiles, tileRegion, padPatchEdges, toNchw, downsampleCore, classifyFailure } from "./tile-core.mjs";
+ 
+ const MODEL_URL = "https://huggingface.co/Heliosoph/realesrgan-onnx/resolve/488e5dda07333179f229a6205d92135eea4c25e9/realesr-general-x4v3.onnx?download=true";
+ const MODEL_SHA256 = "09b757accd747d7e423c1d352b3e8f23e77cc5742d04bae958d4eb8082b76fa4";
+-const TILE_CORE = 128;
+-const HALO = 16;
+-const PATCH = TILE_CORE + HALO * 2;
+-const ORT_ASSET_BASE = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/";
++const ORT_BASE = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/";
++// The WebGPU bundle pulls the 26.8 MB asyncify .wasm even for the WASM provider; the WASM-only bundle pulls the 14.2 MB one.
++const ORT_BUNDLES = { wasm: ORT_BASE + "ort.wasm.bundle.min.mjs", webgpu: ORT_BASE + "ort.webgpu.bundle.min.mjs" };
++
+ let cancelled = false;
+ let activeSession = null;
+-
+-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
++let stage = "start";               // reported with every error so the UI can say what failed
+ const post = (message, transfer = []) => self.postMessage(message, transfer);
++const stageLabel = s => ({ "runtime-import": "loading ONNX Runtime", "model-download": "downloading the model", integrity: "verifying the model",
++  "session-create": "creating the inference session", inference: "running tiles", start: "starting" }[s] || s);
+ 
+ async function loadModelBytes() {
++  stage = "model-download";
+   const response = await fetch(MODEL_URL, { mode: "cors", cache: "force-cache" });
+   if (!response.ok) throw new Error("Model download failed (HTTP " + response.status + ").");
+   const expected = Number(response.headers.get("content-length")) || 0;
+   let bytes;
+   if (!response.body) {
+     bytes = new Uint8Array(await response.arrayBuffer());
+-    post({ type: "progress", phase: "model", progress: 0.16, detail: "Model downloaded" });
+   } else {
+     const reader = response.body.getReader();
+-    const chunks = [];
+-    let received = 0;
++    let chunks = [], received = 0;
+     while (true) {
+       if (cancelled) throw new Error("Cancelled");
+       const { done, value } = await reader.read();
+       if (done) break;
+-      chunks.push(value);
+-      received += value.byteLength;
+-      const ratio = expected ? clamp(received / expected, 0, 1) : 0;
++      chunks.push(value); received += value.byteLength;
++      const ratio = expected ? Math.min(1, received / expected) : 0;
+       post({ type: "progress", phase: "model", progress: 0.04 + ratio * 0.12,
+-        detail: "Downloading model " + (expected ? Math.round(ratio * 100) + "%" : Math.round(received / 1048576 * 10) / 10 + " MB") });
++        detail: "Downloading model " + (expected ? Math.round(ratio * 100) + "%" : Math.round(received / 104857.6) / 10 + " MB") });
+     }
+     bytes = new Uint8Array(received);
+     let offset = 0;
+     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
++    chunks = null;                  // drop the chunk list now; only the joined copy stays
+   }
++  stage = "integrity";
+   if (!self.crypto || !self.crypto.subtle) throw new Error("Secure model checksum verification is unavailable in this browser context.");
+   const digest = new Uint8Array(await self.crypto.subtle.digest("SHA-256", bytes));
+-  const sha256 = Array.from(digest, value => value.toString(16).padStart(2, "0")).join("");
++  const sha256 = Array.from(digest, v => v.toString(16).padStart(2, "0")).join("");
+   if (sha256 !== MODEL_SHA256) throw new Error("Downloaded model failed its pinned SHA-256 integrity check.");
+   post({ type: "progress", phase: "model", progress: 0.17, detail: "Pinned model checksum verified" });
+   return bytes;
+ }
+ 
+-async function chooseProvider() {
++async function chooseProvider(backend) {
++  if (backend === "wasm") return "wasm";
+   try {
+     if (!navigator.gpu || typeof navigator.gpu.requestAdapter !== "function") return "wasm";
+     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "low-power" });
+@@ -54,159 +57,111 @@ async function chooseProvider() {
+   } catch (_) { return "wasm"; }
+ }
+ 
+-async function createSession(bytes, provider) {
+-  ort.env.wasm.wasmPaths = ORT_ASSET_BASE;
++let ort = null, ortBundle = "";
++async function loadRuntime(provider) {
++  stage = "runtime-import";
++  if (ort && (provider === "wasm" || ortBundle === "webgpu")) return;     // reuse what is loaded (WASM EP is inside the WebGPU bundle)
++  ortBundle = provider === "webgpu" ? "webgpu" : "wasm";
++  ort = await import(ORT_BUNDLES[ortBundle]);
++  ort.env.wasm.wasmPaths = ORT_BASE;
+   ort.env.wasm.numThreads = 1;
+-  const providers = provider === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
+-  return ort.InferenceSession.create(bytes, { executionProviders: providers });
+ }
+ 
+-function edgePaddedTile(bitmap, sourceWidth, sourceHeight, coreX, coreY, coreWidth, coreHeight) {
+-  const requestX = coreX - HALO;
+-  const requestY = coreY - HALO;
+-  const sourceX = Math.max(0, requestX);
+-  const sourceY = Math.max(0, requestY);
+-  const sourceRight = Math.min(sourceWidth, coreX + coreWidth + HALO);
+-  const sourceBottom = Math.min(sourceHeight, coreY + coreHeight + HALO);
+-  const sourceW = sourceRight - sourceX;
+-  const sourceH = sourceBottom - sourceY;
+-  const destX = sourceX - requestX;
+-  const destY = sourceY - requestY;
++async function createSession(bytes, provider, lowMemory) {
++  stage = "session-create";
++  await loadRuntime(provider);
++  stage = "session-create";
++  const options = { executionProviders: provider === "webgpu" ? ["webgpu", "wasm"] : ["wasm"] };
++  if (lowMemory && provider === "wasm") { options.enableCpuMemArena = false; options.enableMemPattern = false; }   // trade a little speed for less retained memory
++  return ort.InferenceSession.create(bytes, options);
++}
+ 
++async function runTiles(bitmap, session, provider, runId, stats) {
++  stage = "inference";
++  const sourceWidth = bitmap.width, sourceHeight = bitmap.height;
++  const outputWidth = sourceWidth * 2, outputHeight = sourceHeight * 2;
++  const { total, tiles } = planTiles(sourceWidth, sourceHeight);
++  const inputName = session.inputNames[0], outputName = session.outputNames[0];
++  // One canvas and one input buffer for the whole run (v0.4 allocated a new canvas + Float32Array per tile).
+   const canvas = new OffscreenCanvas(PATCH, PATCH);
+   const ctx = canvas.getContext("2d", { willReadFrequently: true });
+   if (!ctx) throw new Error("Could not create a tile canvas.");
+-  ctx.clearRect(0, 0, PATCH, PATCH);
+   ctx.imageSmoothingEnabled = false;
+-  ctx.drawImage(bitmap, sourceX, sourceY, sourceW, sourceH, destX, destY, sourceW, sourceH);
+-  const rgba = ctx.getImageData(0, 0, PATCH, PATCH);
+-  const pixels = rgba.data;
+-  const x0 = destX, x1 = destX + sourceW - 1;
+-  const y0 = destY, y1 = destY + sourceH - 1;
+-  for (let y = 0; y < PATCH; y++) {
+-    const sy = clamp(y, y0, y1);
+-    for (let x = 0; x < PATCH; x++) {
+-      if (x >= x0 && x <= x1 && y >= y0 && y <= y1) continue;
+-      const sx = clamp(x, x0, x1);
+-      const from = (sy * PATCH + sx) * 4;
+-      const to = (y * PATCH + x) * 4;
+-      pixels[to] = pixels[from];
+-      pixels[to + 1] = pixels[from + 1];
+-      pixels[to + 2] = pixels[from + 2];
+-      pixels[to + 3] = 255;
+-    }
+-  }
+-  return pixels;
+-}
+-
+-function toNchw(rgba) {
+-  const plane = PATCH * PATCH;
+-  const tensor = new Float32Array(plane * 3);
+-  for (let i = 0, p = 0; i < plane; i++, p += 4) {
+-    tensor[i] = rgba[p] / 255;
+-    tensor[plane + i] = rgba[p + 1] / 255;
+-    tensor[plane * 2 + i] = rgba[p + 2] / 255;
+-  }
+-  return tensor;
+-}
+-
+-function downsampleCore(output, dims, coreWidth, coreHeight) {
+-  const [batch, channels, outH, outW] = dims;
+-  if (batch !== 1 || channels !== 3 || outW !== PATCH * 4 || outH !== PATCH * 4) {
+-    throw new Error("Unexpected model output shape: " + dims.join("×") + ". Expected 4× RGB output.");
+-  }
+-  const resultW = coreWidth * 2;
+-  const resultH = coreHeight * 2;
+-  const rgba = new Uint8ClampedArray(resultW * resultH * 4);
+-  const channelSize = outW * outH;
+-  const startX = HALO * 4;
+-  const startY = HALO * 4;
+-  for (let y = 0; y < resultH; y++) {
+-    const sy = startY + y * 2;
+-    for (let x = 0; x < resultW; x++) {
+-      const sx = startX + x * 2;
+-      const i00 = sy * outW + sx;
+-      const i01 = i00 + 1;
+-      const i10 = i00 + outW;
+-      const i11 = i10 + 1;
+-      const dest = (y * resultW + x) * 4;
+-      for (let c = 0; c < 3; c++) {
+-        const base = c * channelSize;
+-        const value = (output[base + i00] + output[base + i01] + output[base + i10] + output[base + i11]) * 63.75;
+-        rgba[dest + c] = clamp(value, 0, 255);
+-      }
+-      rgba[dest + 3] = 255;
+-    }
+-  }
+-  return rgba;
+-}
+-
+-async function runTiles(bitmap, session, provider, runId) {
+-  const sourceWidth = bitmap.width;
+-  const sourceHeight = bitmap.height;
+-  const outputWidth = sourceWidth * 2;
+-  const outputHeight = sourceHeight * 2;
+-  const columns = Math.ceil(sourceWidth / TILE_CORE);
+-  const rows = Math.ceil(sourceHeight / TILE_CORE);
+-  const total = columns * rows;
+-  const inputName = session.inputNames[0];
+-  const outputName = session.outputNames[0];
++  const input = new Float32Array(PATCH * PATCH * 3);
+   let done = 0;
++  stats.tileMs = [];
+   post({ type: "ready", runId, provider, sourceWidth, sourceHeight, outputWidth, outputHeight, total });
+-
+-  for (let row = 0; row < rows; row++) {
+-    for (let col = 0; col < columns; col++) {
++  try {
++    for (const tile of tiles) {                                   // strictly sequential: one tile in memory at a time
+       if (cancelled) throw new Error("Cancelled");
+-      const coreX = col * TILE_CORE;
+-      const coreY = row * TILE_CORE;
+-      const coreWidth = Math.min(TILE_CORE, sourceWidth - coreX);
+-      const coreHeight = Math.min(TILE_CORE, sourceHeight - coreY);
+-      const rgba = edgePaddedTile(bitmap, sourceWidth, sourceHeight, coreX, coreY, coreWidth, coreHeight);
+-      const tensorData = toNchw(rgba);
+-      const inputTensor = new ort.Tensor("float32", tensorData, [1, 3, PATCH, PATCH]);
++      const t0 = performance.now();
++      const region = tileRegion(tile, sourceWidth, sourceHeight);
++      ctx.clearRect(0, 0, PATCH, PATCH);
++      ctx.drawImage(bitmap, region.sourceX, region.sourceY, region.sourceWidth, region.sourceHeight, region.destX, region.destY, region.sourceWidth, region.sourceHeight);
++      const pixels = padPatchEdges(ctx.getImageData(0, 0, PATCH, PATCH).data, region);
++      toNchw(pixels, input);
++      const inputTensor = new ort.Tensor("float32", input, [1, 3, PATCH, PATCH]);
+       let result;
+       try { result = await session.run({ [inputName]: inputTensor }); }
+       finally { inputTensor.dispose?.(); }
+       if (cancelled) throw new Error("Cancelled");
+       const output = result[outputName];
+-      let tile;
+-      try { tile = downsampleCore(output.data, output.dims, coreWidth, coreHeight); }
+-      finally { for (const name of Object.keys(result)) result[name].dispose?.(); }
+-      const tileX = coreX * 2;
+-      const tileY = coreY * 2;
+-      post({ type: "tile", runId, x: tileX, y: tileY, width: coreWidth * 2, height: coreHeight * 2,
+-        buffer: tile.buffer, done: done + 1, total, provider }, [tile.buffer]);
++      let tilePixels;
++      try { tilePixels = downsampleCore(output.data, output.dims, tile.coreWidth, tile.coreHeight); }
++      finally { for (const name of Object.keys(result)) result[name].dispose?.(); }     // free the 4.9 MB output tensor immediately
++      post({ type: "tile", runId, x: tile.coreX * 2, y: tile.coreY * 2, width: tile.coreWidth * 2, height: tile.coreHeight * 2,
++        buffer: tilePixels.buffer, done: done + 1, total, provider }, [tilePixels.buffer]);
+       done++;
+-      post({ type: "progress", runId, phase: "inference", progress: 0.2 + 0.8 * done / total,
+-        detail: "Tile " + done + " of " + total, provider });
++      stats.tileMs.push(performance.now() - t0);
++      post({ type: "progress", runId, phase: "inference", progress: 0.2 + 0.8 * done / total, detail: "Tile " + done + " of " + total, provider });
+     }
+-  }
+-  post({ type: "complete", runId, provider, outputWidth, outputHeight, total });
++  } finally { canvas.width = canvas.height = 0; }
++  post({ type: "complete", runId, provider, outputWidth, outputHeight, total, diag: summarise(stats, provider, total) });
++}
++
++function summarise(stats, provider, total) {
++  const ms = stats.tileMs || [], sum = ms.reduce((a, b) => a + b, 0);
++  const heap = self.performance && performance.memory ? performance.memory : null;
++  return {
++    provider, runtime: ortBundle + " bundle", tiles: total,
++    modelMs: Math.round(stats.modelMs || 0), sessionMs: Math.round(stats.sessionMs || 0), modelBytes: stats.modelBytes || 0,
++    firstTileMs: ms.length ? Math.round(ms[0]) : 0, avgTileMs: ms.length ? Math.round(sum / ms.length) : 0, maxTileMs: ms.length ? Math.round(Math.max(...ms)) : 0,
++    totalTileSeconds: Math.round(sum / 100) / 10,
++    jsHeapUsedMiB: heap ? Math.round(heap.usedJSHeapSize / 104857.6) / 10 : null,
++    lowMemoryOptions: !!stats.lowMemory
++  };
+ }
+ 
+ self.onmessage = async event => {
+   const message = event.data || {};
+   if (message.type === "cancel") { cancelled = true; return; }
+   if (message.type !== "run") return;
+-  cancelled = false;
+-  const { bitmap, runId } = message;
+-  let provider = "wasm";
++  cancelled = false; stage = "start";
++  const { bitmap, runId, backend = "auto", lowMemory = false } = message;
++  const stats = { lowMemory };
++  let provider = "wasm", bytes = null;
+   try {
+-    post({ type: "progress", runId, phase: "runtime", progress: 0.02, detail: "ONNX Runtime Web 1.30.0 ready" });
+-    const bytes = await loadModelBytes();
++    post({ type: "progress", runId, phase: "runtime", progress: 0.02, detail: "Starting AI worker" });
++    let t = performance.now();
++    bytes = await loadModelBytes();
++    stats.modelMs = performance.now() - t; stats.modelBytes = bytes.byteLength;
+     if (cancelled) throw new Error("Cancelled");
+     post({ type: "progress", runId, phase: "model", progress: 0.18, detail: "Loading Real-ESRGAN General x4v3" });
+-    provider = await chooseProvider();
++    provider = await chooseProvider(backend);
++    t = performance.now();
+     try {
+-      activeSession = await createSession(bytes, provider);
++      activeSession = await createSession(bytes, provider, lowMemory);
+     } catch (gpuError) {
+       if (provider !== "webgpu") throw gpuError;
+       provider = "wasm";
+       post({ type: "provider", runId, provider, detail: "WebGPU setup failed; switching to WASM" });
+-      activeSession = await createSession(bytes, provider);
++      activeSession = await createSession(bytes, provider, lowMemory);
+     }
++    stats.sessionMs = performance.now() - t;
++    if (provider === "wasm") bytes = null;                       // ONNX Runtime holds its own copy; keep ours only for a WebGPU→WASM fallback
++    post({ type: "progress", runId, phase: "runtime", progress: 0.19, detail: "Inference session ready · " + provider.toUpperCase() });
+     try {
+-      await runTiles(bitmap, activeSession, provider, runId);
++      await runTiles(bitmap, activeSession, provider, runId, stats);
+     } catch (inferenceError) {
+       if (provider !== "webgpu" || cancelled || inferenceError.message === "Cancelled") throw inferenceError;
+       try { await activeSession.release(); } catch (_) {}
+@@ -214,13 +169,18 @@ self.onmessage = async event => {
+       provider = "wasm";
+       const reason = String(inferenceError && inferenceError.message || inferenceError).slice(0, 180);
+       post({ type: "reset", runId, provider, detail: "WebGPU inference failed (" + reason + "); restarting all tiles on WASM" });
+-      activeSession = await createSession(bytes, provider);
+-      await runTiles(bitmap, activeSession, provider, runId);
++      activeSession = await createSession(bytes, provider, lowMemory);
++      bytes = null;
++      await runTiles(bitmap, activeSession, provider, runId, stats);
+     }
+   } catch (error) {
+     if (error && error.message === "Cancelled") post({ type: "cancelled", runId });
+-    else post({ type: "error", runId, provider, message: error && error.message ? error.message : String(error) });
++    else {
++      const failure = classifyFailure(error, stage);
++      post({ type: "error", runId, provider, stage, stageLabel: stageLabel(stage), kind: failure.kind, message: failure.message });
++    }
+   } finally {
++    bytes = null;
+     try { if (activeSession) await activeSession.release(); } catch (_) {}
+     activeSession = null;
+     try { if (bitmap) bitmap.close(); } catch (_) {}
+diff --git a/ai-enhancement.js b/ai-enhancement.js
+index b1e1bb8..27af5cd 100644
+--- a/ai-enhancement.js
++++ b/ai-enhancement.js
+@@ -3,10 +3,13 @@
+ (() => {
+   const MODEL_URL = "https://huggingface.co/Heliosoph/realesrgan-onnx/resolve/488e5dda07333179f229a6205d92135eea4c25e9/realesr-general-x4v3.onnx?download=true";
+   const ORT_VERSION = "1.30.0";
++  const APP_VERSION = "v0.4.1";
+   const SMALL_LONG_EDGE = 1600;
+-  const MAX_OUTPUT_EDGE = 8192;
++  const MP = window.PixelforgeMemory;           // memory-profile.js (loaded before this file)
+   const MiB = 1024 * 1024;
++  const MAX_OUTPUT_EDGE = MP ? MP.MAX_OUTPUT_EDGE : 8192;
+   const $ = id => document.getElementById(id);
++  const store = (() => { try { return window.sessionStorage; } catch (_) { return null; } })();
+ 
+   const AIEnhancementEngine = Object.freeze({
+     modelUrl: MODEL_URL,
+@@ -15,25 +18,15 @@
+     halo: 16,
+     smallLongEdge: SMALL_LONG_EDGE,
+     maxOutputEdge: MAX_OUTPUT_EDGE,
+-    memoryBudgetBytes() {
+-      const gb = Number(navigator.deviceMemory) || 0;
+-      if (gb && gb <= 2) return 128 * MiB;
+-      if (gb >= 8) return 256 * MiB;
+-      if (gb >= 4) return 192 * MiB;
+-      return 128 * MiB;
+-    },
++    memoryBudgetBytes() { return MP.budgetBytes(navigator.deviceMemory); },
++    // Legacy modes ("full"/"small") kept for compatibility; profile ids (p512, p800, p1024, p1600) are the v0.4.1 way.
+     dimensions(width, height, mode) {
+-      if (mode !== "small") return { width, height, scale: 1 };
+-      const scale = Math.min(1, SMALL_LONG_EDGE / Math.max(width, height));
+-      return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)), scale };
+-    },
+-    estimateBytes(width, height, sourceWidth = width, sourceHeight = height) {
+-      // Original capture + same-size comparison preview + processing bitmap + 2x result + runtime/model/tile reserve.
+-      return sourceWidth * sourceHeight * 4 + width * height * 28 + 64 * MiB;
+-    },
+-    exceedsCanvasLimit(width, height) {
+-      return width * 2 > MAX_OUTPUT_EDGE || height * 2 > MAX_OUTPUT_EDGE;
++      if (mode === "full") return { width, height, scale: 1 };
++      const profile = MP.PROFILES.find(p => p.id === mode) || MP.PROFILES.find(p => p.id === "p1600");
++      return MP.dimensionsFor(profile, width, height);
+     },
++    estimateBytes(width, height, sourceWidth = width, sourceHeight = height) { return MP.estimateBytes(width, height, sourceWidth, sourceHeight); },
++    exceedsCanvasLimit(width, height) { return MP.exceedsCanvasLimit(width, height); },
+     createWorker() {
+       return new Worker(new URL("./ai-enhancement-worker.js", window.location.href), { type: "module", name: "pixelforge-ai-enhancer" });
+     }
+@@ -45,7 +38,7 @@
+       open: $("aiEnhance"), dialog: $("aiStudio"), close: $("aiClose"), size: $("aiSize"), estimate: $("aiEstimate"),
+       info: $("aiInfo"), status: $("aiStatus"), progress: $("aiProgress"), run: $("aiRun"), cancel: $("aiCancel"),
+       fit: $("aiFit"), jpg: $("aiJpg"), png: $("aiPng"), cmp: $("aiCmp"), wrap: $("aiCmpWrap"),
+-      original: $("aiOriginal"), result: $("aiResult"), split: $("aiSplit")
++      original: $("aiOriginal"), result: $("aiResult"), split: $("aiSplit"), backend: $("aiBackend"), diag: $("aiDiag")
+     };
+     let source = null;
+     let worker = null;
+@@ -56,27 +49,82 @@
+     let zoom1 = false;
+     let dragging = false;
+     let outputInfo = null;
++    let plan = null;              // MemoryProfile plan for the open capture
++    let runInfo = null;           // { longEdge, id } of the run in progress
++    let lastRunDiag = null, lastError = null;
++    const startupNote = (() => {
++      const edge = MP ? MP.recoverInterruptedRun(store) : null;
++      return edge ? "The previous AI run did not finish (the browser or Android probably ran out of memory at " + edge + " px). Sizes of " + edge + " px and above are blocked for the rest of this session." : "";
++    })();
+ 
+     function formatMB(bytes) { return (bytes / MiB).toFixed(0) + " MiB"; }
++    function buildPlan() {
++      plan = MP.plan(source.width, source.height, { budget: AIEnhancementEngine.memoryBudgetBytes(), capLongEdge: MP.readFailureCap(store) });
++    }
++    function selectedOption() { return plan && plan.options.find(o => o.id === els.size.value) || null; }
+     function selectedDimensions() {
+-      if (!source) return null;
+-      return AIEnhancementEngine.dimensions(source.width, source.height, els.size.value);
++      const o = selectedOption();
++      return o ? { width: o.width, height: o.height, scale: o.scale } : null;
++    }
++    function populateOptions(keepId) {
++      els.size.textContent = "";
++      for (const o of plan.options) {
++        const el = document.createElement("option");
++        el.value = o.id;
++        el.disabled = !o.allowed;
++        el.textContent = o.label + " · " + o.width + "×" + o.height + " → " + o.outputWidth + "×" + o.outputHeight + " · ~" + formatMB(o.estimate.total) +
++          (o.allowed ? (o.id === plan.recommendedId ? " · recommended" : "") : " · too large for this device");
++        els.size.appendChild(el);
++      }
++      const keep = plan.options.find(o => o.id === keepId && o.allowed);
++      els.size.value = keep ? keep.id : (plan.recommendedId || plan.options[0].id);
+     }
+     function updateMemory() {
+-      if (!source) return;
+-      const dims = selectedDimensions();
+-      const estimate = AIEnhancementEngine.estimateBytes(dims.width, dims.height, source.width, source.height);
+-      const budget = AIEnhancementEngine.memoryBudgetBytes();
+-      const tooLarge = estimate > budget || AIEnhancementEngine.exceedsCanvasLimit(dims.width, dims.height) || !originalReady;
+-      const outputW = dims.width * 2, outputH = dims.height * 2;
+-      els.estimate.textContent = "Processing copy " + dims.width + "×" + dims.height + " → " + outputW + "×" + outputH +
+-        " (2×). Estimated peak " + formatMB(estimate) + "; conservative budget " + formatMB(budget) + ". " +
+-        (tooLarge ? "Choose the smaller processing copy before running." : "Estimate is within the app limit; actual browser/GPU memory varies.");
+-      els.estimate.classList.toggle("warn", tooLarge);
+-      els.run.disabled = busy || tooLarge || !source;
+-      els.size.querySelector('option[value="full"]').disabled =
+-        AIEnhancementEngine.estimateBytes(source.width, source.height, source.width, source.height) > budget ||
+-        AIEnhancementEngine.exceedsCanvasLimit(source.width, source.height);
++      if (!source || !plan) return;
++      const budget = plan.budget;
++      const o = selectedOption();
++      let text, warn;
++      if (!plan.recommendedId) {
++        const smallest = plan.options[0];
++        text = "No processing size fits this device's memory budget (the smallest, " + smallest.width + "×" + smallest.height + ", needs about " + formatMB(smallest.estimate.total) +
++          " against a " + formatMB(budget) + " budget). AI enhancement stays disabled; the memory check is not bypassed. Try a smaller capture.";
++        warn = true;
++      } else {
++        const outputW = o.outputWidth, outputH = o.outputHeight;
++        warn = !o.allowed || !originalReady;
++        text = "Processing copy " + o.width + "×" + o.height + " → " + outputW + "×" + outputH + " (2×). Estimated peak " + formatMB(o.estimate.total) + "; conservative budget " + formatMB(budget) + ". " +
++          (o.allowed ? "Within the app limit; actual browser memory varies, so the app does not assume today's free RAM stays free." : o.reason + " Choose a smaller size.");
++      }
++      els.estimate.textContent = text;
++      els.estimate.classList.toggle("warn", warn);
++      els.run.disabled = busy || !source || !originalReady || !o || !o.allowed;
++      renderDiag();
++    }
++    function renderDiag() {
++      if (!els.diag) return;
++      const L = ["PIXELFORGE AI " + APP_VERSION + " diagnostics",
++        "Device memory (navigator.deviceMemory, coarse): " + (navigator.deviceMemory || "not reported") + " GB · CPU threads: " + (navigator.hardwareConcurrency || "?") +
++          " · cross-origin isolated: " + !!window.crossOriginIsolated + " · WebGPU API: " + !!navigator.gpu,
++        "Browser: " + navigator.userAgent];
++      if (source && plan) {
++        const o = selectedOption();
++        const cap = MP.readFailureCap(store);
++        L.push("Capture: " + source.width + "×" + source.height + " · budget " + formatMB(plan.budget) + " · recommended: " + (plan.recommendedId || "none") +
++          (isFinite(cap) ? " · failure cap this session: " + cap + " px" : ""));
++        if (o) {
++          L.push("Selected: " + o.id + " " + o.width + "×" + o.height + " → " + o.outputWidth + "×" + o.outputHeight + " · estimate " + formatMB(o.estimate.total) + " (" + (o.allowed ? "allowed" : "blocked") + ")");
++          for (const it of o.estimate.items) L.push("   " + it.label + ": " + (it.bytes / MiB).toFixed(1) + " MiB");
++        }
++        L.push("Backend setting: " + els.backend.value + (els.backend.value === "wasm" ? " (WASM only)" : " (WebGPU if available, else WASM)"));
++      }
++      if (lastRunDiag) {
++        const d = lastRunDiag;
++        L.push("Last run: " + d.provider.toUpperCase() + " · " + d.runtime + " · " + d.tiles + " tiles · model " + (d.modelBytes / MiB).toFixed(1) + " MiB in " + d.modelMs + " ms · session " + d.sessionMs + " ms" +
++          " · tiles first/avg/max " + d.firstTileMs + "/" + d.avgTileMs + "/" + d.maxTileMs + " ms · total " + d.totalTileSeconds + " s" +
++          (d.jsHeapUsedMiB != null ? " · JS heap " + d.jsHeapUsedMiB + " MiB" : "") + (d.lowMemoryOptions ? " · low-memory session options" : ""));
++      }
++      if (lastError) L.push("Last error: [" + lastError.stage + " / " + lastError.kind + "] " + lastError.message);
++      els.diag.textContent = L.join("\n");
+     }
+     function setProgress(value, text) {
+       const pct = Math.max(0, Math.min(100, Math.round((value || 0) * 100)));
+@@ -127,16 +175,15 @@
+       closeWorker(false);
+       source = canvas;
+       zoom1 = false;
+-      els.size.value = "full";
+-      const fullBudget = AIEnhancementEngine.memoryBudgetBytes();
+-      if (AIEnhancementEngine.estimateBytes(canvas.width, canvas.height, canvas.width, canvas.height) > fullBudget ||
+-          AIEnhancementEngine.exceedsCanvasLimit(canvas.width, canvas.height)) els.size.value = "small";
++      lastRunDiag = null; lastError = null;
++      buildPlan();
++      populateOptions(null);
+       els.dialog.classList.add("on");
+       try { copyOriginal(source, selectedDimensions()); }
+       catch (error) { statusError(error.message); }
+       updateMemory();
+       layout();
+-      setProgress(0, "Ready. Real-ESRGAN x4v3 inference will create a separate 2× output.");
++      setProgress(0, startupNote || (plan.recommendedId ? "Ready. Real-ESRGAN x4v3 inference will create a separate 2× output." : "AI enhancement is disabled for this capture: no processing size fits the memory budget."));
+       window.addEventListener("resize", layout);
+     }
+     function finishUI() {
+@@ -183,11 +230,15 @@
+     }
+     async function run() {
+       if (busy || !source || !originalReady) return;
+-      const dims = selectedDimensions();
+-      const estimated = AIEnhancementEngine.estimateBytes(dims.width, dims.height, source.width, source.height);
+-      if (estimated > AIEnhancementEngine.memoryBudgetBytes() || AIEnhancementEngine.exceedsCanvasLimit(dims.width, dims.height)) {
+-        updateMemory(); return;
+-      }
++      // Safety check is re-evaluated at click time against a fresh plan (budget + session failure cap); it is never skipped.
++      const chosenId = els.size.value;
++      buildPlan();
++      const chosen = plan.options.find(o => o.id === chosenId);
++      if (!chosen || !chosen.allowed) { populateOptions(null); updateMemory(); return; }
++      const dims = { width: chosen.width, height: chosen.height, scale: chosen.scale };
++      runInfo = { id: chosen.id, longEdge: chosen.longEdge };
++      lastRunDiag = null; lastError = null;
++      MP.markRunStart(store, chosen.longEdge);
+       busy = true;
+       hasResult = false;
+       els.run.disabled = true;
+@@ -225,9 +276,8 @@
+               layout();
+               setProgress(0.2, "Enhancing tile 0 of " + message.total + " · " + providerName(message.provider));
+             } catch (error) {
+-              statusError(error.message);
+               closeWorker(true);
+-              finishUI();
++              failRun({ stage: "result-canvas", stageLabel: "allocating the 2× result canvas", kind: /allocat|memory|size/i.test(error.message) ? "out-of-memory" : "unknown", provider: message.provider, message: error.message });
+             }
+           } else if (message.type === "tile") {
+             try {
+@@ -235,13 +285,14 @@
+               const image = new ImageData(pixels, message.width, message.height);
+               els.result.getContext("2d").putImageData(image, message.x, message.y);
+             } catch (error) {
+-              statusError("Could not write an enhanced tile: " + error.message);
+-              closeWorker(true); finishUI();
++              closeWorker(true);
++              failRun({ stage: "tile-write", stageLabel: "writing an enhanced tile", kind: "unknown", provider: message.provider, message: "Could not write an enhanced tile: " + error.message });
+             }
+           } else if (message.type === "reset") {
+             if (outputInfo) els.result.getContext("2d").clearRect(0, 0, outputInfo.width, outputInfo.height);
+             setProgress(0.2, message.detail + " · WASM");
+           } else if (message.type === "complete") {
++            MP.markRunEnd(store); lastRunDiag = message.diag || null;
+             hasResult = true;
+             els.cmp.classList.add("has");
+             els.jpg.disabled = els.png.disabled = false;
+@@ -250,27 +301,46 @@
+             setProgress(1, "AI enhancement complete · " + providerName(message.provider) + " · drag the divider to compare");
+             closeWorker(false); finishUI(); layout();
+           } else if (message.type === "cancelled") {
++            MP.markRunEnd(store);
+             closeWorker(false); finishUI();
+             setProgress(0, "AI enhancement cancelled. The original photo is unchanged.");
+           } else if (message.type === "error") {
+-            statusError((message.provider ? providerName(message.provider) + ": " : "") + message.message);
+-            clearOutput(); closeWorker(false); finishUI();
++            failRun({ stage: message.stage, stageLabel: message.stageLabel, kind: message.kind, provider: message.provider, message: message.message });
+           }
+         };
+         activeWorker.onerror = event => {
+           if (runId !== currentRun || worker !== activeWorker) return;
+-          statusError(event.message || "AI worker failed to start. Check HTTPS, CDN/model access, and browser support.");
+-          clearOutput(); closeWorker(false); finishUI();
++          failRun({ stage: "worker-start", stageLabel: "starting the AI worker", kind: "unknown", provider: "",
++            message: (event && event.message) || "The AI worker could not start. Check HTTPS, CDN/model access and browser support (module workers)." });
+         };
+-        activeWorker.postMessage({ type: "run", runId, bitmap }, [bitmap]);
++        activeWorker.onmessageerror = () => {
++          if (runId !== currentRun || worker !== activeWorker) return;
++          failRun({ stage: "worker-message", stageLabel: "receiving data from the AI worker", kind: "unknown", provider: "", message: "A message from the AI worker could not be read." });
++        };
++        activeWorker.postMessage({ type: "run", runId, bitmap, backend: els.backend.value, lowMemory: plan.budget <= 128 * MiB }, [bitmap]);
+         els.run.textContent = "Enhancing…";
+       } catch (error) {
+         if (runId === currentRun) {
+-          statusError(error.message || String(error));
+-          finishUI();
++          const text = String(error && error.message || error);
++          failRun({ stage: "prepare", stageLabel: "preparing the processing copy", kind: /memory|allocation|array/i.test(text) ? "out-of-memory" : "unknown", provider: "", message: text });
+         }
+       }
+     }
++    // One place that turns every failure into a specific message, records out-of-memory against the size that failed, and cleans up.
++    function failRun(f) {
++      MP.markRunEnd(store);
++      lastError = { stage: f.stage, kind: f.kind, message: f.message };
++      let text = "AI enhancement failed while " + f.stageLabel + (f.provider ? " (" + providerName(f.provider) + ")" : "") + ": " + f.message;
++      if (!/[.!?]$/.test(text)) text += ".";
++      if (f.kind === "out-of-memory" && runInfo) {
++        MP.recordFailure(store, runInfo.longEdge);
++        text += " The browser ran out of memory at " + runInfo.longEdge + " px, so that size and larger are blocked for this session. Pick a smaller size.";
++      } else if (f.kind === "network") text += " Check the connection: the model and ONNX Runtime download from Hugging Face and jsDelivr.";
++      else if (f.kind === "integrity") text += " The file was rejected and not used.";
++      setProgress(0, text);
++      clearOutput(); closeWorker(false); finishUI();
++      if (source) { const keep = els.size.value; buildPlan(); populateOptions(keep); updateMemory(); }
++    }
+     async function download(format) {
+       if (!hasResult || !els.result.width || !window.PixelforgeExportEngine) return;
+       try {
+@@ -279,6 +349,7 @@
+       } catch (error) { setProgress(1, "AI export failed: " + error.message); }
+     }
+     function close() {
++      MP.markRunEnd(store);
+       currentRun++;
+       closeWorker(true);
+       window.removeEventListener("resize", layout);
+@@ -311,6 +382,7 @@
+     els.close.addEventListener("click", close);
+     els.cancel.addEventListener("click", () => {
+       if (!busy) return;
++      MP.markRunEnd(store);
+       currentRun++;
+       closeWorker(true);
+       clearOutput();
+@@ -339,7 +411,18 @@
+     });
+     window.addEventListener("pagehide", close);
+ 
+-    if (!window.PixelforgeExportEngine || !window.createImageBitmap || typeof Worker === "undefined") {
++    // WASM-only is the default on low-memory devices: WebGPU buffers are not covered by the byte estimate. ?backend=wasm|auto overrides.
++    (() => {
++      const q = new URLSearchParams(window.location.search).get("backend");
++      const low = MP && AIEnhancementEngine.memoryBudgetBytes() <= 128 * MiB;
++      els.backend.value = q === "wasm" || q === "auto" ? q : (low ? "wasm" : "auto");
++      els.backend.addEventListener("change", renderDiag);
++    })();
++    if (!MP) {
++      els.open.disabled = true;
++      els.open.title = "memory-profile.js did not load, so the memory safety check is unavailable.";
++      els.status.textContent = "AI enhancement is disabled: the memory safety module (memory-profile.js) failed to load.";
++    } else if (!window.PixelforgeExportEngine || !window.createImageBitmap || typeof Worker === "undefined") {
+       els.open.disabled = true;
+       els.open.title = "AI enhancement requires a modern HTTPS browser with Web Workers and ImageBitmap.";
+       els.status.textContent = "AI enhancement is unavailable in this browser.";
+diff --git a/docs/v0.4.1-report.md b/docs/v0.4.1-report.md
+new file mode 100644
+index 0000000..9bfc23e
+--- /dev/null
++++ b/docs/v0.4.1-report.md
+@@ -0,0 +1,35 @@
++# PIXELFORGE AI v0.4.1 — low-memory profiles (branch `v0.4.1-low-memory-profiles`)
++
++Not merged. `main` is untouched. Run `cd tests && npm install && npm test` to reproduce the automated results.
++
++## Why v0.4 rejected 1059×1600 → 2118×3200
++The estimator is `source×4 + processing×28 + 64 MiB`. The 28 bytes/px are: comparison copy 4 + processing bitmap 4 + 2× result canvas 16 + headroom 4.
++- With a 2118×3200 source the estimate is 135.1 MiB (reported: 136) vs the 128 MiB budget (`navigator.deviceMemory` reports 2 on a 2.79 GiB phone). The same processing size with source = processing is 115.7 MiB and would pass. **The source dimensions were not in the report; 2118×3200 is inferred from the numbers.** The diagnostics panel now prints the real ones.
++- v0.4 offered only "Full" and "≤1600 px". Once 1600 px failed there was no smaller choice, so Run stayed disabled with the message "choose the smaller copy" while the smaller copy was already selected.
++- The 64 MiB runtime reserve is a v0.4 guess, not a measurement. It is unchanged.
++
++## What changed
++| Area | Change |
++|---|---|
++| `memory-profile.js` (new) | Same formula and budgets, itemised. Profiles 512 / 800 / 1024 / 1600 / full. Recommends the largest profile within budget. Blocks anything over budget or over the 8192 px canvas limit; if nothing fits, AI stays disabled. Session-scoped failure memory and detection of runs killed mid-way. |
++| `tile-core.mjs` (new) | Tile planning, halo/edge padding, NCHW conversion, 4×→2× downsample. Same maths as v0.4, now shared by worker and tests. |
++| `ai-enhancement-worker.js` | One canvas and one input buffer for the whole run (v0.4 allocated both per tile). Model bytes dropped after a WASM session is created. WASM-only ORT bundle (14.2 MB .wasm) instead of the WebGPU bundle (26.8 MB asyncify .wasm) when running WASM. Optional `enableCpuMemArena/enableMemPattern=false` on low-memory devices. Errors carry stage and kind. Per-run timing diagnostics. |
++| `ai-enhancement.js` | Size selector built from the plan. Safety check re-evaluated at click time. Specific messages for runtime, download, checksum, session, inference, canvas-allocation and worker-start failures. Out-of-memory blocks that size and larger for the session. Backend selector (WASM only by default on ≤128 MiB devices; `?backend=wasm|auto`). Diagnostics panel. |
++| `index.html` | Version label, backend selector, diagnostics `<details>`, one `<script>` tag. Camera, controls and Photo Studio code untouched. |
++
++Kept: 2× output, original capture never written to, 128 px tiles with 16 px halo, edge replication, SHA-256 model pin, strictly serial tiles (already true in v0.4).
++
++## Evidence and its limits
++Raw output: `docs/v0.4.1-test-output.txt` (37 checks).
++- **Real ONNX Runtime Web 1.30.0 WASM backend, in Node, with a deterministic stand-in 4× model** (not Real-ESRGAN): 1059×1600 → 2118×3200 over 117 serial tiles is pixel-exact against the expected result, with default and low-memory session options. Odd sizes and edges are exact too.
++- Unit tests for the estimator (equals the v0.4 formula on 500 random sizes), profile planning, tile coverage, edge replication and error classification.
++- jsdom tests drive the real `ai-enhancement.js` against `index.html`'s real markup with a stubbed worker/canvas.
++
++**Not tested, so not claimed:** the itel A665L or any phone; Real-ESRGAN inference or speed; real memory use or savings; WebGPU; Chrome Android module-worker behaviour; whether the session failure marker survives a tab kill on Android.
++
++## Device test checklist (itel A665L)
++1. Open the deployed branch build in Chrome with `?backend=wasm`.
++2. Capture a photo, tap AI Enhance 2×. Note the recommended size and the diagnostics text.
++3. Run at the recommended size (expected 1024 px class). Copy the Diagnostics text.
++4. Try 1600 px only if the app allows it. Note any crash, reload or "ran out of memory" message.
++5. Confirm camera switching, controls and Photo Studio still work.
+diff --git a/docs/v0.4.1-test-output.txt b/docs/v0.4.1-test-output.txt
+new file mode 100644
+index 0000000..f15fbdf
+--- /dev/null
++++ b/docs/v0.4.1-test-output.txt
+@@ -0,0 +1,67 @@
++# Raw test output — 2026-12-12T09:56Z — Node v22.23.5, onnxruntime-web 1.30.0, jsdom
++
++## unit.test.mjs
++Memory estimator / profiles
++  PASS  itemised estimator equals the v0.4 formula for 500 random sizes (not loosened)
++  PASS  budget thresholds unchanged (0/unknown, 2, 3, 4, 8 GB)
++        v0.4 estimate for 1059×1600 with a 2118×3200 source = 135.1 MiB (budget 128.0) → rejected
++        same processing size when source == processing        = 115.7 MiB → would pass
++        p512  339×512 est 94.5 MiB ALLOWED
++        p800  530×800 est 101.2 MiB ALLOWED
++        p1024 678×1024 est 108.4 MiB ALLOWED
++        p1600 1059×1600 est 135.1 MiB blocked: Estimated 135 MiB exceeds the 128 MiB budget.
++        full  2118×3200 est 270.8 MiB blocked: Estimated 271 MiB exceeds the 128 MiB budget.
++  PASS  itel A665L case: 1059×1600 processing / 2118×3200 output (source ≈2118×3200)
++  PASS  v0.4 dead end is gone: some option stays selectable whenever any size fits
++  PASS  plan invariants over 2,000 random sources: allowed ⇒ within budget & canvas limit; recommended is the largest allowed
++        5000×5000 source, smallest profile needs 166.4 MiB vs 128 MiB budget
++  PASS  check is never bypassed: a source too large for every profile yields no recommendation
++  PASS  canvas limit still blocks 2× outputs beyond 8192 px
++  PASS  small sources collapse to a single 'full' option (no duplicate sizes)
++  PASS  failure cap blocks the failed size and everything larger
++  PASS  session failure memory + interrupted-run recovery (fake storage)
++
++Tile maths (overlap, edges, 2× output)
++  PASS  1059×1600 → 9×13 = 117 tiles; each pixel covered exactly once
++  PASS  every tile patch = source sampled with clamped (edge-replicated) coordinates, incl. 1059×1600 right/bottom edges
++  PASS  toNchw layout/normalisation and buffer reuse
++  PASS  downsampleCore: 2×2 box average, halo discarded, clamped, alpha 255
++  PASS  downsampleCore rejects a wrong model output shape with a clear message
++  PASS  classifyFailure separates out-of-memory / network / integrity / unknown
++
++16 passed, 0 failed
++
++## ort-wasm.test.mjs
++ONNX Runtime Web 1.30.0 · WASM execution provider · Node v22.23.5
++  PASS  WASM session creates with default options
++        output 2118×3200, tiles 117, mismatching bytes 0, avg tile 8.0 ms (stand-in model; NOT Real-ESRGAN speed)
++  PASS  1059×1600 → 2118×3200 (117 serial tiles) is pixel-exact vs reference, default options
++  PASS  WASM session creates with low-memory options (enableCpuMemArena/enableMemPattern off)
++        output 2118×3200, tiles 117, mismatching bytes 0, avg tile 6.8 ms (stand-in model; NOT Real-ESRGAN speed)
++  PASS  1059×1600 → 2118×3200 (117 serial tiles) is pixel-exact vs reference, low-memory options (enableCpuMemArena/enableMemPattern off)
++  PASS  odd sizes incl. 1×1, 127×129, 161×33 stay exact (partial tiles + clamped edges)
++  PASS  original input image is never modified by the pipeline
++  PASS  a model with the wrong output shape fails with a clear error (not silent garbage)
++
++7 passed, 0 failed
++
++## ui.test.mjs
++UI behaviour (jsdom, stubbed worker/canvas)
++        p512  p800  p1024  p1600(blocked)  full(blocked)  → selected p1024
++  PASS  itel-like device (2 GB class), 2118×3200 capture: p1024 recommended+selected, p1600/full disabled, Run enabled, WASM default
++  PASS  a blocked size can't be run: forcing the select to p1600 then clicking Run does not start a worker
++  PASS  capture too large for every profile: Run disabled with a plain explanation (no bypass)
++  PASS  smaller-than-1600 capture (1059×1600) offers full resolution as the recommended size
++  PASS  8 GB-class device keeps a larger budget (256 MiB) and allows 1600 px for the same capture
++  PASS  ?backend=wasm|auto overrides the default
++  PASS  Run: worker gets WASM backend, lowMemory flag and a 678×1024 bitmap; original canvas untouched; success enables downloads and shows diagnostics
++        status: AI enhancement failed while running tiles (WASM): memory access out of bounds. The browser ran out of memory at 1024 px, so that size and larger are blocked for this session. Pick a smaller size.
++  PASS  out-of-memory from the worker: stage + cause shown, size recorded, p1024 blocked, p800 selected next
++  PASS  model download / integrity / runtime-import errors are reported with their own stage text
++  PASS  worker fails to start (e.g. module worker / CDN blocked): clear message, UI recovers
++  PASS  interrupted previous run (tab killed mid-run) caps sizes on the next load and tells the user
++  PASS  cancel and close clear the in-progress marker and terminate the worker
++  PASS  if memory-profile.js fails to load, AI Enhance stays disabled with an explanation (check can't be skipped)
++  PASS  v0.3 pieces still present in index.html: camera, Photo Studio, export, capture hooks
++
++14 passed, 0 failed
+diff --git a/index.html b/index.html
+index 8019f22..cce25ea 100644
+--- a/index.html
++++ b/index.html
+@@ -102,12 +102,13 @@ input[type=range]{width:100%;accent-color:var(--brass);min-height:28px}input[typ
+ .aiProgress{height:4px;background:var(--line)}#aiProgress{height:100%;width:0;background:var(--brass);transition:width .15s}.aiStatus{padding:7px 12px;font-size:.78rem;color:var(--dim);min-height:2.5em;line-height:1.45}
+ .aiOptions{display:grid;grid-template-columns:1fr;gap:6px;padding:4px 12px 8px}.aiOptions label{font-size:.82rem;color:var(--dim)}.aiOptions select{padding:8px;margin-left:8px}.aiActions{display:flex;gap:8px;padding:6px 12px;flex-wrap:wrap}.aiActions .btn{padding:9px 12px;font-size:.82rem}.aiActions .btn:disabled{opacity:.4}
+ #aiEstimate{font-size:.74rem;color:var(--dim);line-height:1.45}#aiEstimate.warn{color:var(--brass)}
++.aiDiagBox{font-size:.72rem;color:var(--dim)}.aiDiagBox summary{cursor:pointer;padding:4px 0}#aiDiag{white-space:pre-wrap;word-break:break-word;max-height:30vh;overflow:auto;margin:4px 0 0;font:inherit;user-select:text}
+ </style>
+ </head>
+ <body>
+ <header>
+   <div class="brand">PIXEL<span>FORGE</span> AI</div>
+-  <div class="ver">v0.4 AI enhancement prototype</div>
++  <div class="ver">v0.4.1 AI enhancement · low-memory profiles</div>
+ </header>
+ <main id="app">
+   <div class="stage">
+@@ -162,8 +163,11 @@ input[type=range]{width:100%;accent-color:var(--brass);min-height:28px}input[typ
+   <div class="aiCmpWrap" id="aiCmpWrap"><div class="aiCmp" id="aiCmp"><canvas id="aiOriginal"></canvas><canvas id="aiResult"></canvas><button class="aiSplit" id="aiSplit" aria-label="Drag to compare original and AI enhanced"><i></i></button><span class="aiTag l">Original</span><span class="aiTag r">AI · 2×</span></div></div>
+   <div class="aiProgress"><div id="aiProgress"></div></div><div class="aiStatus" id="aiStatus" role="status" aria-live="polite">AI enhancement is separate from Photo Studio filters.</div>
+   <div class="aiOptions"><label for="aiSize">Processing copy
+-    <select class="btn" id="aiSize"><option value="full">Full resolution</option><option value="small">Smaller copy (long edge ≤1600 px)</option></select>
+-  </label><p id="aiEstimate" class="hint"></p></div>
++    <select class="btn" id="aiSize"><option value="full">Full resolution</option></select>
++  </label><label for="aiBackend">Backend
++    <select class="btn" id="aiBackend"><option value="auto">Auto (WebGPU if available, else WASM)</option><option value="wasm">WASM only</option></select>
++  </label><p id="aiEstimate" class="hint"></p>
++  <details class="aiDiagBox"><summary>Diagnostics (memory, backend, timings, errors)</summary><pre id="aiDiag"></pre></details></div>
+   <div class="aiActions"><button class="btn" id="aiFit">View 1:1</button><button class="btn primary" id="aiRun">Run AI enhancement (2×)</button><button class="btn" id="aiCancel" hidden>Cancel</button><button class="btn" id="aiJpg" disabled>Download AI JPEG</button><button class="btn" id="aiPng" disabled>Download AI PNG</button></div>
+ </section>
+ <div id="raw" role="dialog" aria-label="Raw video test">
+@@ -926,6 +930,7 @@ showMsg("Start the camera", "Tap the button and allow camera access when your br
+ applyPreviewMode(); renderDiag();
+ setInterval(() => { if (els.diag.style.display === "block") renderDiag(true); }, 1000);
+ </script>
++<script src="./memory-profile.js"></script>
+ <script src="./ai-enhancement.js"></script>
+ </body>
+ </html>
+diff --git a/memory-profile.js b/memory-profile.js
+new file mode 100644
+index 0000000..e6fd037
+--- /dev/null
++++ b/memory-profile.js
+@@ -0,0 +1,104 @@
++"use strict";
++/* PIXELFORGE AI v0.4.1 — memory estimator + adaptive processing profiles.
++ * Classic script (window.PixelforgeMemory) that also loads under Node for tests.
++ * The estimator is the v0.4 formula, itemised. It is NOT loosened: same bytes, same budget.
++ * Adaptive behaviour comes from choosing a smaller processing copy, never from skipping the check. */
++(function (root, factory) {
++  if (typeof module === "object" && module.exports) module.exports = factory();
++  else root.PixelforgeMemory = factory();
++})(typeof self !== "undefined" ? self : this, function () {
++  const MiB = 1024 * 1024;
++  const MAX_OUTPUT_EDGE = 8192;
++  const RUNTIME_RESERVE = 64 * MiB;   // model + ONNX Runtime + tile buffers (v0.4 value; not yet measured on device)
++
++  // Initial profiles; the numbers are starting points, "subject to actual testing".
++  const PROFILES = Object.freeze([
++    Object.freeze({ id: "p512", longEdge: 512, label: "512 px (lowest memory)" }),
++    Object.freeze({ id: "p800", longEdge: 800, label: "800 px" }),
++    Object.freeze({ id: "p1024", longEdge: 1024, label: "1024 px" }),
++    Object.freeze({ id: "p1600", longEdge: 1600, label: "1600 px" }),
++    Object.freeze({ id: "full", longEdge: Infinity, label: "Full resolution" })
++  ]);
++
++  /** Same thresholds as v0.4. navigator.deviceMemory is coarse (a 2.79 GiB phone reports 2), so unknown/low → smallest budget. */
++  function budgetBytes(deviceMemoryGB) {
++    const gb = Number(deviceMemoryGB) || 0;
++    if (gb && gb <= 2) return 128 * MiB;
++    if (gb >= 8) return 256 * MiB;
++    if (gb >= 4) return 192 * MiB;
++    return 128 * MiB;
++  }
++
++  /** Itemised estimate. Sum is identical to v0.4: source*4 + processing*28 + 64 MiB. */
++  function estimate(width, height, sourceWidth = width, sourceHeight = height) {
++    const px = width * height;
++    const items = [
++      { key: "source", label: "Original capture (read-only)", bytes: sourceWidth * sourceHeight * 4 },
++      { key: "comparison", label: "Comparison copy of processing image", bytes: px * 4 },
++      { key: "bitmap", label: "Processing bitmap sent to worker", bytes: px * 4 },
++      { key: "result", label: "2× result canvas", bytes: px * 4 * 4 },
++      { key: "headroom", label: "Tile transfer / compositing headroom", bytes: px * 4 },
++      { key: "runtime", label: "Model + ONNX Runtime + tile reserve", bytes: RUNTIME_RESERVE }
++    ];
++    return { total: items.reduce((s, i) => s + i.bytes, 0), items };
++  }
++  const estimateBytes = (w, h, sw, sh) => estimate(w, h, sw, sh).total;
++
++  const exceedsCanvasLimit = (w, h) => w * 2 > MAX_OUTPUT_EDGE || h * 2 > MAX_OUTPUT_EDGE;
++
++  function dimensionsFor(profile, width, height) {
++    const longEdge = Math.max(width, height);
++    const scale = Math.min(1, profile.longEdge / longEdge);
++    return { width: Math.max(1, Math.round(width * scale)), height: Math.max(1, Math.round(height * scale)), scale };
++  }
++
++  /**
++   * Evaluate every profile for a source image.
++   * opts.budget: bytes. opts.capLongEdge: processing long edges >= this are blocked (set after a failure this session).
++   * Returns { budget, options[], recommendedId|null }. A profile is `allowed` only if its estimate is within budget.
++   */
++  function plan(sourceWidth, sourceHeight, opts = {}) {
++    const budget = opts.budget || budgetBytes(opts.deviceMemory);
++    const cap = opts.capLongEdge || Infinity;
++    const options = [];
++    for (const profile of PROFILES) {
++      const dims = dimensionsFor(profile, sourceWidth, sourceHeight);
++      if (profile.id !== "full" && dims.scale === 1) continue;            // source already smaller: "full" covers it
++      const est = estimate(dims.width, dims.height, sourceWidth, sourceHeight);
++      const longEdge = Math.max(dims.width, dims.height);
++      let reason = "";
++      if (exceedsCanvasLimit(dims.width, dims.height)) reason = "2× output would exceed the " + MAX_OUTPUT_EDGE + " px canvas limit.";
++      else if (est.total > budget) reason = "Estimated " + Math.round(est.total / MiB) + " MiB exceeds the " + Math.round(budget / MiB) + " MiB budget.";
++      else if (longEdge >= cap) reason = "A run at this size failed earlier in this browser session; choose a smaller size.";
++      options.push({
++        id: profile.id, label: profile.id === "full" ? "Full resolution" : profile.label,
++        width: dims.width, height: dims.height, scale: dims.scale, longEdge,
++        outputWidth: dims.width * 2, outputHeight: dims.height * 2,
++        estimate: est, allowed: reason === "", reason
++      });
++    }
++    let best = null;
++    for (const o of options) if (o.allowed && (!best || o.width * o.height > best.width * best.height)) best = o;
++    return { budget, options, recommendedId: best ? best.id : null };
++  }
++
++  // ---- session-scoped failure memory (injectable storage so tests need no browser) ----
++  const FAIL_KEY = "pf_ai_fail_edge", RUN_KEY = "pf_ai_run_edge";
++  function safe(fn) { try { return fn(); } catch (_) { return undefined; } }
++  function recordFailure(storage, longEdge) {
++    safe(() => { const cur = Number(storage.getItem(FAIL_KEY)) || Infinity; storage.setItem(FAIL_KEY, String(Math.min(cur, longEdge))); });
++  }
++  function readFailureCap(storage) { const v = Number(safe(() => storage.getItem(FAIL_KEY))); return v > 0 ? v : Infinity; }
++  function markRunStart(storage, longEdge) { safe(() => storage.setItem(RUN_KEY, String(longEdge))); }
++  function markRunEnd(storage) { safe(() => storage.removeItem(RUN_KEY)); }
++  /** If a previous run never ended (tab killed by the OS), treat it as an out-of-memory failure at that size. */
++  function recoverInterruptedRun(storage) {
++    const edge = Number(safe(() => storage.getItem(RUN_KEY)));
++    if (!(edge > 0)) return null;
++    markRunEnd(storage); recordFailure(storage, edge);
++    return edge;
++  }
++
++  return Object.freeze({ MiB, MAX_OUTPUT_EDGE, RUNTIME_RESERVE, PROFILES, budgetBytes, estimate, estimateBytes, exceedsCanvasLimit,
++    dimensionsFor, plan, recordFailure, readFailureCap, markRunStart, markRunEnd, recoverInterruptedRun });
++});
+diff --git a/tests/.gitignore b/tests/.gitignore
+new file mode 100644
+index 0000000..c2658d7
+--- /dev/null
++++ b/tests/.gitignore
+@@ -0,0 +1 @@
++node_modules/
+diff --git a/tests/fixtures/nn4x-160.onnx b/tests/fixtures/nn4x-160.onnx
+new file mode 100644
+index 0000000000000000000000000000000000000000..304728b35efb17a3aff75415f088e5cdbff2f8f7
+GIT binary patch
+literal 267
+zcmZusJqyAx5KZid;Z!IY#7VGY78fTMi(^MemlE3u0h34)L7fWzk^WSpW^{OW+<Whi
+zcZ6*F5xg*DQeST#5^E&nuH_fuXl`ykkY#=lPCf-&!?HETc2aXM8gIFFXJZxj(&$E+
+zPL#miLn+~{YzLe$3h9>~Yr(B>{=+R`8mHe%cD{t0L7}PEn>$;Qw7~lqp)L^WcM(<S
+t6`K$g^iR$j9ak|oUBH}RN?}BBKmrLF@VA^wh;RJy^jYxq***nS%-&PzL2v*7
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/harness.mjs b/tests/harness.mjs
+new file mode 100644
+index 0000000..0daaf01
+--- /dev/null
++++ b/tests/harness.mjs
+@@ -0,0 +1,6 @@
++let passed = 0, failed = 0;
++export async function test(name, fn) {
++  try { await fn(); passed++; console.log("  PASS  " + name); }
++  catch (e) { failed++; console.log("  FAIL  " + name + "\n        " + (e && e.stack ? e.stack.split("\n").slice(0, 3).join("\n        ") : e)); }
++}
++export function done() { console.log("\n" + passed + " passed, " + failed + " failed"); process.exit(failed ? 1 : 0); }
+diff --git a/tests/ort-wasm.test.mjs b/tests/ort-wasm.test.mjs
+new file mode 100644
+index 0000000..94f6d38
+--- /dev/null
++++ b/tests/ort-wasm.test.mjs
+@@ -0,0 +1,76 @@
++// End-to-end pipeline test on the real ONNX Runtime Web 1.30.0 WASM backend (running in Node, not a phone).
++// Model: tests/fixtures/nn4x-160.onnx — a deterministic nearest-neighbour 4× stand-in with the same I/O shape as Real-ESRGAN x4v3
++// (input 1×3×160×160 → output 1×3×640×640). With it, the correct 2× output is exactly the source repeated 2×2,
++// so any seam, offset, overlap or edge-handling error shows up as a pixel mismatch.
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import * as ort from "onnxruntime-web";
++import { test, done } from "./harness.mjs";
++import * as T from "../tile-core.mjs";
++
++ort.env.wasm.numThreads = 1;
++const model = fs.readFileSync(new URL("./fixtures/nn4x-160.onnx", import.meta.url));
++
++function makeImage(w, h) { const d = new Uint8ClampedArray(w * h * 4); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = (y * w + x) * 4; d[i] = (x * 5 + y) % 256; d[i + 1] = (y * 3 + x * 2) % 256; d[i + 2] = (x ^ y) % 256; d[i + 3] = 255; } return d; }
++
++async function enhance(img, w, h, session, tileTimes) {
++  const out = new Uint8ClampedArray(w * 2 * h * 2 * 4);
++  const input = new Float32Array(T.PATCH * T.PATCH * 3);            // reused for every tile, as in the worker
++  const patch = new Uint8ClampedArray(T.PATCH * T.PATCH * 4);
++  const name = session.inputNames[0], outName = session.outputNames[0];
++  for (const tile of T.planTiles(w, h).tiles) {
++    const t0 = performance.now();
++    const r = T.tileRegion(tile, w, h); patch.fill(0);
++    for (let y = 0; y < r.sourceHeight; y++) for (let x = 0; x < r.sourceWidth; x++) {
++      const from = ((r.sourceY + y) * w + r.sourceX + x) * 4, to = ((r.destY + y) * T.PATCH + r.destX + x) * 4;
++      patch[to] = img[from]; patch[to + 1] = img[from + 1]; patch[to + 2] = img[from + 2]; patch[to + 3] = 255;
++    }
++    T.padPatchEdges(patch, r); T.toNchw(patch, input);
++    const tensor = new ort.Tensor("float32", input, [1, 3, T.PATCH, T.PATCH]);
++    const res = await session.run({ [name]: tensor }); tensor.dispose?.();
++    const o = res[outName];
++    const px = T.downsampleCore(o.data, o.dims, tile.coreWidth, tile.coreHeight);
++    for (const k of Object.keys(res)) res[k].dispose?.();
++    for (let y = 0; y < tile.coreHeight * 2; y++) out.set(px.subarray(y * tile.coreWidth * 8, (y + 1) * tile.coreWidth * 8), ((tile.coreY * 2 + y) * w * 2 + tile.coreX * 2) * 4);
++    tileTimes.push(performance.now() - t0);
++  }
++  return out;
++}
++function expected2x(img, w, h) {
++  const out = new Uint8ClampedArray(w * 2 * h * 2 * 4);
++  for (let y = 0; y < h * 2; y++) for (let x = 0; x < w * 2; x++) { const s = ((y >> 1) * w + (x >> 1)) * 4, d = (y * w * 2 + x) * 4; out[d] = img[s]; out[d + 1] = img[s + 1]; out[d + 2] = img[s + 2]; out[d + 3] = 255; }
++  return out;
++}
++
++console.log("ONNX Runtime Web " + ort.env.versions.web + " · WASM execution provider · Node " + process.version);
++for (const [label, opts] of [["default options", {}], ["low-memory options (enableCpuMemArena/enableMemPattern off)", { enableCpuMemArena: false, enableMemPattern: false }]]) {
++  await test("WASM session creates with " + label, async () => {
++    const s = await ort.InferenceSession.create(model, { executionProviders: ["wasm"], ...opts });
++    assert.deepEqual(s.inputNames, ["input"]); assert.deepEqual(s.outputNames, ["output"]); await s.release();
++  });
++  await test("1059×1600 → 2118×3200 (117 serial tiles) is pixel-exact vs reference, " + label, async () => {
++    const s = await ort.InferenceSession.create(model, { executionProviders: ["wasm"], ...opts });
++    const w = 1059, h = 1600, img = makeImage(w, h), times = [];
++    const out = await enhance(img, w, h, s, times), ref = expected2x(img, w, h);
++    let bad = 0; for (let i = 0; i < out.length; i++) if (out[i] !== ref[i]) bad++;
++    console.log("        output " + w * 2 + "×" + h * 2 + ", tiles " + times.length + ", mismatching bytes " + bad + ", avg tile " + (times.reduce((a, b) => a + b, 0) / times.length).toFixed(1) + " ms (stand-in model; NOT Real-ESRGAN speed)");
++    assert.equal(bad, 0); assert.equal(times.length, 117); await s.release();
++  });
++}
++await test("odd sizes incl. 1×1, 127×129, 161×33 stay exact (partial tiles + clamped edges)", async () => {
++  const s = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
++  for (const [w, h] of [[1, 1], [127, 129], [161, 33], [300, 7]]) {
++    const img = makeImage(w, h), out = await enhance(img, w, h, s, []), ref = expected2x(img, w, h);
++    assert.deepEqual(Buffer.from(out), Buffer.from(ref), w + "×" + h);
++  }
++  await s.release();
++});
++await test("original input image is never modified by the pipeline", async () => {
++  const s = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
++  const w = 300, h = 200, img = makeImage(w, h), copy = Uint8ClampedArray.from(img);
++  await enhance(img, w, h, s, []); assert.deepEqual(Buffer.from(img), Buffer.from(copy)); await s.release();
++});
++await test("a model with the wrong output shape fails with a clear error (not silent garbage)", async () => {
++  assert.throws(() => T.downsampleCore(new Float32Array(3 * 160 * 160), [1, 3, 160, 160], 128, 128), /Unexpected model output shape/);
++});
++done();
+diff --git a/tests/package-lock.json b/tests/package-lock.json
+new file mode 100644
+index 0000000..745cff5
+--- /dev/null
++++ b/tests/package-lock.json
+@@ -0,0 +1,525 @@
++{
++  "name": "pixelforge-ai-tests",
++  "lockfileVersion": 3,
++  "requires": true,
++  "packages": {
++    "": {
++      "name": "pixelforge-ai-tests",
++      "devDependencies": {
++        "jsdom": "^31.2.0",
++        "onnxruntime-web": "1.30.0"
++      }
++    },
++    "node_modules/@exodus/bytes": {
++      "version": "1.16.0",
++      "resolved": "https://registry.npmjs.org/@exodus/bytes/-/bytes-1.16.0.tgz",
++      "integrity": "sha512-IcpW84uEn3N7ETtNZMlxKhfl6Pec8rUNGOTBtWbK1FKhJxIFAptZyVrvVRVBimAJxJCgc3PxepxkdWWG4DVzfA==",
++      "dev": true,
++      "license": "MIT",
++      "engines": {
++        "node": "^20.19.0 || ^22.12.0 || >=24.0.0"
++      },
++      "peerDependencies": {
++        "@noble/hashes": "^1.8.0 || ^2.0.0"
++      },
++      "peerDependenciesMeta": {
++        "@noble/hashes": {
++          "optional": true
++        }
++      }
++    },
++    "node_modules/@protobufjs/aspromise": {
++      "version": "1.1.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/aspromise/-/aspromise-1.1.2.tgz",
++      "integrity": "sha512-j+gKExEuLmKwvz3OgROXtrJ2UG2x8Ch2YZUxahh+s1F2HZ+wAceUNLkvy6zKCPVRkU++ZWQrdxsUeQXmcg4uoQ==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/base64": {
++      "version": "1.1.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/base64/-/base64-1.1.2.tgz",
++      "integrity": "sha512-AZkcAA5vnN/v4PDqKyMR5lx7hZttPDgClv83E//FMNhR2TMcLUhfRUBHCmSl0oi9zMgDDqRUJkSxO3wm85+XLg==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/codegen": {
++      "version": "2.0.5",
++      "resolved": "https://registry.npmjs.org/@protobufjs/codegen/-/codegen-2.0.5.tgz",
++      "integrity": "sha512-zgXFLzW3Ap33e6d0Wlj4MGIm6Ce8O89n/apUaGNB/jx+hw+ruWEp7EwGUshdLKVRCxZW12fp9r40E1mQrf/34g==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/eventemitter": {
++      "version": "1.1.1",
++      "resolved": "https://registry.npmjs.org/@protobufjs/eventemitter/-/eventemitter-1.1.1.tgz",
++      "integrity": "sha512-vW1GmwMZNnL+gMRaovlh9yZX74kc+TTU3FObkkurpMaRtBfLP3ldjS9KQWlwZgraRE0+dheEEoAxdzcJQ8eXZg==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/fetch": {
++      "version": "1.1.1",
++      "resolved": "https://registry.npmjs.org/@protobufjs/fetch/-/fetch-1.1.1.tgz",
++      "integrity": "sha512-GpptLrs57adMSuHi3VNj0mAF8dwh36LMaYF6XyJ6JMWlVsc+t42tm1HSEDmOs3A8fC9yyeisgLhsTVQokOZ0zw==",
++      "dev": true,
++      "license": "BSD-3-Clause",
++      "dependencies": {
++        "@protobufjs/aspromise": "^1.1.1"
++      }
++    },
++    "node_modules/@protobufjs/float": {
++      "version": "1.0.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/float/-/float-1.0.2.tgz",
++      "integrity": "sha512-Ddb+kVXlXst9d+R9PfTIxh1EdNkgoRe5tOX6t01f1lYWOvJnSPDBlG241QLzcyPdoNTsblLUdujGSE4RzrTZGQ==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/path": {
++      "version": "1.1.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/path/-/path-1.1.2.tgz",
++      "integrity": "sha512-6JOcJ5Tm08dOHAbdR3GrvP+yUUfkjG5ePsHYczMFLq3ZmMkAD98cDgcT2iA1lJ9NVwFd4tH/iSSoe44YWkltEA==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/pool": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/@protobufjs/pool/-/pool-1.1.0.tgz",
++      "integrity": "sha512-0kELaGSIDBKvcgS4zkjz1PeddatrjYcmMWOlAuAPwAeccUrPHdUqo/J6LiymHHEiJT5NrF1UVwxY14f+fy4WQw==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@protobufjs/utf8": {
++      "version": "1.1.2",
++      "resolved": "https://registry.npmjs.org/@protobufjs/utf8/-/utf8-1.1.2.tgz",
++      "integrity": "sha512-b1UQwcEZ4yCnMCD8DAL1VlbvBJE9/IX4FTIp7BG1xYpf29SLazLSrqUkj4w7Y5y7cCVP6E5tcqqcI0xemPkHug==",
++      "dev": true,
++      "license": "BSD-3-Clause"
++    },
++    "node_modules/@types/node": {
++      "version": "26.6.12",
++      "resolved": "https://registry.npmjs.org/@types/node/-/node-26.6.12.tgz",
++      "integrity": "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "undici-types": "~8.9.0"
++      }
++    },
++    "node_modules/bcp-47": {
++      "version": "3.0.1",
++      "resolved": "https://registry.npmjs.org/bcp-47/-/bcp-47-3.0.1.tgz",
++      "integrity": "sha512-yQfnwU37ZGoP8z+g4rKCp9JtsrFWlWxI3xJXo/M47HX5YBibBzFjlYUUho7gtaOdZ+mtEqEpbJbw68nI6WoKqA==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "is-alphabetical": "^2.0.0",
++        "is-alphanumerical": "^2.0.0",
++        "is-decimal": "^2.0.0"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/wooorm"
++      }
++    },
++    "node_modules/bcp-47-match": {
++      "version": "3.0.0",
++      "resolved": "https://registry.npmjs.org/bcp-47-match/-/bcp-47-match-3.0.0.tgz",
++      "integrity": "sha512-uwPxc1+D4ARZZXFRL5PDUv4QwUXVTXM58FarV9lL0I1iOmSBqWEaRyjxYHtDAb5ine+cOmX2WxqJAz1JRQ8yyQ==",
++      "dev": true,
++      "license": "MIT",
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/wooorm"
++      }
++    },
++    "node_modules/data-urls": {
++      "version": "8.0.0",
++      "resolved": "https://registry.npmjs.org/data-urls/-/data-urls-8.0.0.tgz",
++      "integrity": "sha512-JQUCCK+/CAGbGGx618PlFZMXH81Jtj7t73CHv9dd/zVWvxgGT2zLFRjnKb+Ng46GIwcy+f7f88qd4duqllK+WQ==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "whatwg-mimetype": "^5.0.0",
++        "whatwg-url": "^17.1.2"
++      },
++      "engines": {
++        "node": "^22.14.0 || >=24.0.0"
++      }
++    },
++    "node_modules/decimal.js": {
++      "version": "10.6.0",
++      "resolved": "https://registry.npmjs.org/decimal.js/-/decimal.js-10.6.0.tgz",
++      "integrity": "sha512-YpgQiITW3JXGntzdUmyUR1V812Hn8T1YVXhCu+wO3OpS4eU9l4YdD3qjyiKdV6mvV29zapkMeD390UVEf2lkUg==",
++      "dev": true,
++      "license": "MIT"
++    },
++    "node_modules/entities": {
++      "version": "9.0.0",
++      "resolved": "https://registry.npmjs.org/entities/-/entities-9.0.0.tgz",
++      "integrity": "sha512-oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg==",
++      "dev": true,
++      "license": "BSD-2-Clause",
++      "engines": {
++        "node": ">=20.19.0"
++      },
++      "funding": {
++        "url": "https://github.com/fb55/entities?sponsor=1"
++      }
++    },
++    "node_modules/flatbuffers": {
++      "version": "25.9.23",
++      "resolved": "https://registry.npmjs.org/flatbuffers/-/flatbuffers-25.9.23.tgz",
++      "integrity": "sha512-MI1qs7Lo4Syw0EOzUl0xjs2lsoeqFku44KpngfIduHBYvzm8h2+7K8YMQh1JtVVVrUvhLpNwqVi4DERegUJhPQ==",
++      "dev": true,
++      "license": "Apache-2.0"
++    },
++    "node_modules/guid-typescript": {
++      "version": "1.0.9",
++      "resolved": "https://registry.npmjs.org/guid-typescript/-/guid-typescript-1.0.9.tgz",
++      "integrity": "sha512-Y8T4vYhEfwJOTbouREvG+3XDsjr8E3kIr7uf+JZ0BYloFsttiHU0WfvANVsR7TxNUJa/WpCnw/Ino/p+DeBhBQ==",
++      "dev": true,
++      "license": "ISC"
++    },
++    "node_modules/html-encoding-sniffer": {
++      "version": "7.0.0",
++      "resolved": "https://registry.npmjs.org/html-encoding-sniffer/-/html-encoding-sniffer-7.0.0.tgz",
++      "integrity": "sha512-UikN5yr7xsCDAq87Or5or0PAlD3HJJOKVzM05az588WnpDJ4Ux7a2A53Qi6gofGg2/EtvF/H4hCi/TXfCW4Y6w==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "@exodus/bytes": "^1.15.1"
++      },
++      "engines": {
++        "node": "^22.13.0 || >=24.0.0"
++      }
++    },
++    "node_modules/is-alphabetical": {
++      "version": "2.0.1",
++      "resolved": "https://registry.npmjs.org/is-alphabetical/-/is-alphabetical-2.0.1.tgz",
++      "integrity": "sha512-FWyyY60MeTNyeSRpkM2Iry0G9hpr7/9kD40mD/cGQEuilcZYS4okz8SN2Q6rLCJ8gbCt6fN+rC+6tMGS99LaxQ==",
++      "dev": true,
++      "license": "MIT",
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/wooorm"
++      }
++    },
++    "node_modules/is-alphanumerical": {
++      "version": "2.0.1",
++      "resolved": "https://registry.npmjs.org/is-alphanumerical/-/is-alphanumerical-2.0.1.tgz",
++      "integrity": "sha512-hmbYhX/9MUMF5uh7tOXyK/n0ZvWpad5caBA17GsC6vyuCqaWliRG5K1qS9inmUhEMaOBIW7/whAnSwveW/LtZw==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "is-alphabetical": "^2.0.0",
++        "is-decimal": "^2.0.0"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/wooorm"
++      }
++    },
++    "node_modules/is-decimal": {
++      "version": "2.0.1",
++      "resolved": "https://registry.npmjs.org/is-decimal/-/is-decimal-2.0.1.tgz",
++      "integrity": "sha512-AAB9hiomQs5DXWcRB1rqsxGUstbRroFOPPVAomNk/3XHR5JyEZChOyTWe2oayKnsSsr/kcGqF+z6yuH6HHpN0A==",
++      "dev": true,
++      "license": "MIT",
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/wooorm"
++      }
++    },
++    "node_modules/is-potential-custom-element-name": {
++      "version": "1.0.1",
++      "resolved": "https://registry.npmjs.org/is-potential-custom-element-name/-/is-potential-custom-element-name-1.0.1.tgz",
++      "integrity": "sha512-bCYeRA2rVibKZd+s2625gGnGF/t7DSqDs4dP7CrLA1m7jKWz6pps0LpYLJN8Q64HtmPKJ1hrN3nzPNKFEKOUiQ==",
++      "dev": true,
++      "license": "MIT"
++    },
++    "node_modules/jsdom": {
++      "version": "31.2.0",
++      "resolved": "https://registry.npmjs.org/jsdom/-/jsdom-31.2.0.tgz",
++      "integrity": "sha512-caXr7Roz//+6iDEMOs+qZr0Fs9CPMx2AErFoDQmmGA14mM4iefbbcikeY5odc8OtlqLaObaB/5P1nlgNzkh9RA==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "@exodus/bytes": "^1.16.0",
++        "bcp-47": "^3.0.1",
++        "bcp-47-match": "^3.0.0",
++        "data-urls": "^8.0.0",
++        "decimal.js": "^10.6.0",
++        "html-encoding-sniffer": "^7.0.0",
++        "is-potential-custom-element-name": "^1.0.1",
++        "lru-cache": "^11.6.0",
++        "parse5": "^8.1.1",
++        "parse5-parser-stream": "^8.1.1",
++        "saxes": "^6.0.0",
++        "tough-cookie": "^6.1.0",
++        "undici": "^8.14.1",
++        "w3c-xmlserializer": "^6.0.0",
++        "webidl-conversions": "^8.0.1",
++        "whatwg-mimetype": "^5.0.0",
++        "whatwg-url": "^17.3.1",
++        "xml-name-validator": "^5.0.0"
++      },
++      "engines": {
++        "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
++      },
++      "peerDependencies": {
++        "@napi-rs/canvas": "^1.0.13"
++      },
++      "peerDependenciesMeta": {
++        "@napi-rs/canvas": {
++          "optional": true
++        }
++      }
++    },
++    "node_modules/long": {
++      "version": "5.3.2",
++      "resolved": "https://registry.npmjs.org/long/-/long-5.3.2.tgz",
++      "integrity": "sha512-mNAgZ1GmyNhD7AuqnTG3/VQ26o760+ZYBPKjPvugO8+nLbYfX6TVpJPseBvopbdY+qpZ/lKUnmEc1LeZYS3QAA==",
++      "dev": true,
++      "license": "Apache-2.0"
++    },
++    "node_modules/lru-cache": {
++      "version": "11.6.0",
++      "resolved": "https://registry.npmjs.org/lru-cache/-/lru-cache-11.6.0.tgz",
++      "integrity": "sha512-YkzBl7mf6lJnQyG73hQg/cP4ScPVne3glI5MWlBRdHawpugolNHSQE6hQQ98JhSLldiMpC0JC38DUgZsKqXrDQ==",
++      "dev": true,
++      "license": "BlueOak-1.0.0",
++      "engines": {
++        "node": "20 || >=22"
++      }
++    },
++    "node_modules/onnxruntime-common": {
++      "version": "1.30.0",
++      "resolved": "https://registry.npmjs.org/onnxruntime-common/-/onnxruntime-common-1.30.0.tgz",
++      "integrity": "sha512-7fdVWjAID1dVhH/G8qK3APARunV4VkBFoCQAP7qp4Wkab0mrorvmc+sqiT+mKXOzDqdjN5j+/Z9nb4gzNPWcyA==",
++      "dev": true,
++      "license": "MIT"
++    },
++    "node_modules/onnxruntime-web": {
++      "version": "1.30.0",
++      "resolved": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.30.0.tgz",
++      "integrity": "sha512-q0y+JrrtukXSzsBWEMccVfqX25LRmosXHF+CaRJmg8pZClzcV7svNc4rKY3jL02Vb7QmRMDs1SigqR4CXAfKYQ==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "flatbuffers": "^25.1.24",
++        "guid-typescript": "^1.0.9",
++        "long": "^5.2.3",
++        "onnxruntime-common": "1.30.0",
++        "platform": "^1.3.6",
++        "protobufjs": "^7.2.4"
++      }
++    },
++    "node_modules/parse5": {
++      "version": "8.1.1",
++      "resolved": "https://registry.npmjs.org/parse5/-/parse5-8.1.1.tgz",
++      "integrity": "sha512-EcR/6WDcU7b2N3vQSxKALCk9lXGtUMQxXio008OEMBE0kavu/7JLfBEeFPzi43nMqVDSbEn3QCK+BMCc9zO//w==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "entities": "^9.0.0"
++      },
++      "funding": {
++        "url": "https://github.com/inikulin/parse5?sponsor=1"
++      }
++    },
++    "node_modules/parse5-parser-stream": {
++      "version": "8.1.1",
++      "resolved": "https://registry.npmjs.org/parse5-parser-stream/-/parse5-parser-stream-8.1.1.tgz",
++      "integrity": "sha512-hMcVbbUJcQmP8rURWUdYrT1flRiBiBVjq/RYGguJpDUgIXSqdYKlE0CxthmdMWoSlBAuL5bUBa73g0pttSy7Hw==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "parse5": "^8.1.1"
++      },
++      "funding": {
++        "url": "https://github.com/inikulin/parse5?sponsor=1"
++      }
++    },
++    "node_modules/platform": {
++      "version": "1.3.6",
++      "resolved": "https://registry.npmjs.org/platform/-/platform-1.3.6.tgz",
++      "integrity": "sha512-fnWVljUchTro6RiCFvCXBbNhJc2NijN7oIQxbwsyL0buWJPG85v81ehlHI9fXrJsMNgTofEoWIQeClKpgxFLrg==",
++      "dev": true,
++      "license": "MIT"
++    },
++    "node_modules/protobufjs": {
++      "version": "7.6.6",
++      "resolved": "https://registry.npmjs.org/protobufjs/-/protobufjs-7.6.6.tgz",
++      "integrity": "sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg==",
++      "dev": true,
++      "hasInstallScript": true,
++      "license": "BSD-3-Clause",
++      "dependencies": {
++        "@protobufjs/aspromise": "^1.1.2",
++        "@protobufjs/base64": "^1.1.2",
++        "@protobufjs/codegen": "^2.0.5",
++        "@protobufjs/eventemitter": "^1.1.1",
++        "@protobufjs/fetch": "^1.1.1",
++        "@protobufjs/float": "^1.0.2",
++        "@protobufjs/path": "^1.1.2",
++        "@protobufjs/pool": "^1.1.0",
++        "@protobufjs/utf8": "^1.1.1",
++        "@types/node": ">=13.7.0",
++        "long": "^5.3.2"
++      },
++      "engines": {
++        "node": ">=12.0.0"
++      }
++    },
++    "node_modules/punycode": {
++      "version": "2.3.1",
++      "resolved": "https://registry.npmjs.org/punycode/-/punycode-2.3.1.tgz",
++      "integrity": "sha512-vYt7UD1U9Wg6138shLtLOvdAu+8DsC/ilFtEVHcH+wydcSpNE20AfSOduf6MkRFahL5FY7X1oU7nKVZFtfq8Fg==",
++      "dev": true,
++      "license": "MIT",
++      "engines": {
++        "node": ">=6"
++      }
++    },
++    "node_modules/saxes": {
++      "version": "6.0.0",
++      "resolved": "https://registry.npmjs.org/saxes/-/saxes-6.0.0.tgz",
++      "integrity": "sha512-xAg7SOnEhrm5zI3puOOKyy1OMcMlIJZYNJY7xLBwSze0UjhPLnWfj2GF2EpT0jmzaJKIWKHLsaSSajf35bcYnA==",
++      "dev": true,
++      "license": "ISC",
++      "dependencies": {
++        "xmlchars": "^2.2.0"
++      },
++      "engines": {
++        "node": ">=v12.22.7"
++      }
++    },
++    "node_modules/tldts": {
++      "version": "7.6.7",
++      "resolved": "https://registry.npmjs.org/tldts/-/tldts-7.6.7.tgz",
++      "integrity": "sha512-NXpO45vQGNakb48p6aosE8msUBe6DxBZQd3bRObCe5EXCYwRRrQLWQ26/cwaQbvMHvh6dsZn/c2QEzeBjPDRhw==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "tldts-core": "^7.6.7"
++      },
++      "bin": {
++        "tldts": "bin/cli.js"
++      }
++    },
++    "node_modules/tldts-core": {
++      "version": "7.6.7",
++      "resolved": "https://registry.npmjs.org/tldts-core/-/tldts-core-7.6.7.tgz",
++      "integrity": "sha512-XKwBJNIoQbr1fSjG8c5XMlmRX4MEuSRSqKfwf/F7sfhRVAWR/azbpUdPJCnKo2c3T9bemDgCKPqAAH30Lr9k2A==",
++      "dev": true,
++      "license": "MIT"
++    },
++    "node_modules/tough-cookie": {
++      "version": "6.1.1",
++      "resolved": "https://registry.npmjs.org/tough-cookie/-/tough-cookie-6.1.1.tgz",
++      "integrity": "sha512-rc1lW5ADTz0l5vDXcz/9SU9ud2n5c3eNyDHOaQjf1Qxiu6F4s/DcyCDRsRQ1E2jrgxrS9ig3WhK50nZtuoQ0Dw==",
++      "dev": true,
++      "license": "BSD-3-Clause",
++      "dependencies": {
++        "tldts": "^7.0.5"
++      },
++      "engines": {
++        "node": ">=16"
++      }
++    },
++    "node_modules/tr46": {
++      "version": "7.0.0",
++      "resolved": "https://registry.npmjs.org/tr46/-/tr46-7.0.0.tgz",
++      "integrity": "sha512-BcDSDW+SIGWVOns1Zm6Yg91q9AEj7eaID0QDY9oIqJD1A8dscNwMcl9Sms2DeuWCNov1X0/oXanHGYQBSLwZsg==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "punycode": "^2.3.1"
++      },
++      "engines": {
++        "node": "^22.14.0 || >=24.0.0"
++      }
++    },
++    "node_modules/undici": {
++      "version": "8.14.1",
++      "resolved": "https://registry.npmjs.org/undici/-/undici-8.14.1.tgz",
++      "integrity": "sha512-mZ8eZekRw1Cv94xAigmXNwZJqvLz8VSt4w61TYkf61twqjTMog818vNzOIbnnuUeyWE5VrKQHG3607WVwRHEGQ==",
++      "dev": true,
++      "license": "MIT",
++      "engines": {
++        "node": ">=22.19.0"
++      }
++    },
++    "node_modules/undici-types": {
++      "version": "8.9.0",
++      "resolved": "https://registry.npmjs.org/undici-types/-/undici-types-8.9.0.tgz",
++      "integrity": "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==",
++      "dev": true,
++      "license": "MIT"
++    },
++    "node_modules/w3c-xmlserializer": {
++      "version": "6.0.0",
++      "resolved": "https://registry.npmjs.org/w3c-xmlserializer/-/w3c-xmlserializer-6.0.0.tgz",
++      "integrity": "sha512-4Nsy8K5Tr6SPDH9jhKJOHf7ChDrc1zufZTVSF7x72hwuEXBqxqk9G6cK+K2NRUtB3iELRJqjXb4JPDMBjMTl2Q==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "xml-name-validator": "^5.0.0"
++      },
++      "engines": {
++        "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
++      }
++    },
++    "node_modules/webidl-conversions": {
++      "version": "8.0.1",
++      "resolved": "https://registry.npmjs.org/webidl-conversions/-/webidl-conversions-8.0.1.tgz",
++      "integrity": "sha512-BMhLD/Sw+GbJC21C/UgyaZX41nPt8bUTg+jWyDeg7e7YN4xOM05YPSIXceACnXVtqyEw/LMClUQMtMZ+PGGpqQ==",
++      "dev": true,
++      "license": "BSD-2-Clause",
++      "engines": {
++        "node": ">=20"
++      }
++    },
++    "node_modules/whatwg-mimetype": {
++      "version": "5.0.0",
++      "resolved": "https://registry.npmjs.org/whatwg-mimetype/-/whatwg-mimetype-5.0.0.tgz",
++      "integrity": "sha512-sXcNcHOC51uPGF0P/D4NVtrkjSU2fNsm9iog4ZvZJsL3rjoDAzXZhkm2MWt1y+PUdggKAYVoMAIYcs78wJ51Cw==",
++      "dev": true,
++      "license": "MIT",
++      "engines": {
++        "node": ">=20"
++      }
++    },
++    "node_modules/whatwg-url": {
++      "version": "17.3.1",
++      "resolved": "https://registry.npmjs.org/whatwg-url/-/whatwg-url-17.3.1.tgz",
++      "integrity": "sha512-PjZzw+QY5MEyuQkR+i/QYIEUk7/27xBTibgmox/azhKrvn/UzcZrIIE3JvLl7KHCD3LmIvUmkbvdLlSbyLRbLw==",
++      "dev": true,
++      "license": "MIT",
++      "dependencies": {
++        "@exodus/bytes": "^1.16.0",
++        "tr46": "^7.0.0",
++        "webidl-conversions": "^8.0.1"
++      },
++      "engines": {
++        "node": "^22.14.0 || >=24.0.0"
++      }
++    },
++    "node_modules/xml-name-validator": {
++      "version": "5.0.0",
++      "resolved": "https://registry.npmjs.org/xml-name-validator/-/xml-name-validator-5.0.0.tgz",
++      "integrity": "sha512-EvGK8EJ3DhaHfbRlETOWAS5pO9MZITeauHKJyb8wyajUfQUenkIg2MvLDTZ4T/TgIcm3HU0TFBgWWboAZ30UHg==",
++      "dev": true,
++      "license": "Apache-2.0",
++      "engines": {
++        "node": ">=18"
++      }
++    },
++    "node_modules/xmlchars": {
++      "version": "2.2.0",
++      "resolved": "https://registry.npmjs.org/xmlchars/-/xmlchars-2.2.0.tgz",
++      "integrity": "sha512-JZnDKK8B0RCDw84FNdDAIpZK+JuJw+s7Lz8nksI7SIuU3UXJJslUthsi+uWBUYOwPFwW7W7PRLRfUKpxjtjFCw==",
++      "dev": true,
++      "license": "MIT"
++    }
++  }
++}
+diff --git a/tests/package.json b/tests/package.json
+new file mode 100644
+index 0000000..03d6934
+--- /dev/null
++++ b/tests/package.json
+@@ -0,0 +1,12 @@
++{
++  "name": "pixelforge-ai-tests",
++  "private": true,
++  "type": "module",
++  "scripts": {
++    "test": "node unit.test.mjs && node ort-wasm.test.mjs && node ui.test.mjs"
++  },
++  "devDependencies": {
++    "jsdom": "^31.2.0",
++    "onnxruntime-web": "1.30.0"
++  }
++}
+diff --git a/tests/ui.test.mjs b/tests/ui.test.mjs
+new file mode 100644
+index 0000000..2499f54
+--- /dev/null
++++ b/tests/ui.test.mjs
+@@ -0,0 +1,141 @@
++// Drives the REAL ai-enhancement.js + memory-profile.js against the REAL markup from index.html inside jsdom.
++// The Worker, createImageBitmap and canvas 2D context are stubs — this tests UI/safety logic, not rendering or inference.
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import { JSDOM } from "jsdom";
++import { test, done } from "./harness.mjs";
++
++const root = new URL("../", import.meta.url);
++const html = fs.readFileSync(new URL("index.html", root), "utf8");
++const memorySrc = fs.readFileSync(new URL("memory-profile.js", root), "utf8");
++const aiSrc = fs.readFileSync(new URL("ai-enhancement.js", root), "utf8");
++const tick = (ms = 0) => new Promise(r => setTimeout(r, ms));
++
++class FakeWorker {
++  static last = null;
++  constructor(url, opts) { this.url = String(url); this.opts = opts; this.sent = []; this.terminated = false; FakeWorker.last = this; }
++  postMessage(m) { this.sent.push(m); }
++  terminate() { this.terminated = true; }
++  emit(data) { this.onmessage && this.onmessage({ data }); }
++}
++
++function boot({ deviceMemory = 2, search = "", seed = {}, withMemoryModule = true } = {}) {
++  const dom = new JSDOM(html, { url: "https://pixelforge.test/" + search, runScripts: "outside-only", pretendToBeVisual: true,
++    beforeParse(w) { for (const [k, v] of Object.entries(seed)) w.sessionStorage.setItem(k, v); } });
++  const w = dom.window;
++  Object.defineProperty(w.navigator, "deviceMemory", { value: deviceMemory, configurable: true });
++  const calls = { getContext: [], bitmaps: [] };
++  w.HTMLCanvasElement.prototype.getContext = function () {
++    calls.getContext.push(this.id || "(anon)");
++    return { drawImage() {}, clearRect() {}, putImageData() {}, imageSmoothingEnabled: true, imageSmoothingQuality: "high" };
++  };
++  w.ImageData = class { constructor(d, width, height) { this.data = d; this.width = width; this.height = height; } };
++  w.createImageBitmap = async c => { const b = { width: c.width, height: c.height, closed: false, close() { this.closed = true; } }; calls.bitmaps.push(b); return b; };
++  w.PixelforgeExportEngine = { download: async () => {} };
++  w.Worker = FakeWorker;
++  const capture = w.document.createElement("canvas");
++  w.PixelforgeCurrentCapture = () => capture;
++  if (withMemoryModule) w.eval(memorySrc);
++  w.eval(aiSrc);
++  const $ = id => w.document.getElementById(id);
++  return { w, $, calls, capture, setCapture(width, height) { capture.width = width; capture.height = height; } };
++}
++const openStudio = async ctx => { ctx.$("aiEnhance").click(); await tick(); };
++const opts = ctx => [...ctx.$("aiSize").options].map(o => ({ id: o.value, disabled: o.disabled, text: o.textContent }));
++
++console.log("UI behaviour (jsdom, stubbed worker/canvas)");
++await test("itel-like device (2 GB class), 2118×3200 capture: p1024 recommended+selected, p1600/full disabled, Run enabled, WASM default", async () => {
++  const c = boot(); c.setCapture(2118, 3200); await openStudio(c);
++  const o = opts(c); console.log("        " + o.map(x => x.id + (x.disabled ? "(blocked)" : "")).join("  ") + "  → selected " + c.$("aiSize").value);
++  assert.deepEqual(o.map(x => x.id), ["p512", "p800", "p1024", "p1600", "full"]);
++  assert.deepEqual(o.filter(x => x.disabled).map(x => x.id), ["p1600", "full"]);
++  assert.equal(c.$("aiSize").value, "p1024"); assert.match(o.find(x => x.id === "p1024").text, /recommended/);
++  assert.equal(c.$("aiRun").disabled, false); assert.equal(c.$("aiBackend").value, "wasm");
++  assert.match(c.$("aiEstimate").textContent, /678×1024 → 1356×2048.*Estimated peak 108 MiB.*budget 128 MiB/);
++  assert.match(c.$("aiDiag").textContent, /Device memory.*: 2 GB/); assert.match(c.$("aiDiag").textContent, /Original capture \(read-only\): 25\.9 MiB/);
++});
++await test("a blocked size can't be run: forcing the select to p1600 then clicking Run does not start a worker", async () => {
++  const c = boot(); c.setCapture(2118, 3200); await openStudio(c); FakeWorker.last = null;
++  c.$("aiSize").querySelector('option[value="p1600"]').disabled = false;       // simulate a tampered/stale UI
++  c.$("aiSize").value = "p1600"; c.$("aiRun").disabled = false; c.$("aiRun").click(); await tick(20);
++  assert.equal(FakeWorker.last, null); assert.equal(c.$("aiSize").value, "p1024");
++});
++await test("capture too large for every profile: Run disabled with a plain explanation (no bypass)", async () => {
++  const c = boot(); c.setCapture(5000, 5000); await openStudio(c);
++  assert.equal(c.$("aiRun").disabled, true); assert.match(c.$("aiEstimate").textContent, /No processing size fits.*not bypassed/);
++  assert.ok(opts(c).every(x => x.disabled));
++});
++await test("smaller-than-1600 capture (1059×1600) offers full resolution as the recommended size", async () => {
++  const c = boot(); c.setCapture(1059, 1600); await openStudio(c);
++  assert.equal(c.$("aiSize").value, "full"); assert.equal(c.$("aiRun").disabled, false);
++});
++await test("8 GB-class device keeps a larger budget (256 MiB) and allows 1600 px for the same capture", async () => {
++  const c = boot({ deviceMemory: 8 }); c.setCapture(2118, 3200); await openStudio(c);
++  assert.equal(c.$("aiSize").value, "p1600"); assert.equal(c.$("aiBackend").value, "auto");
++});
++await test("?backend=wasm|auto overrides the default", async () => {
++  assert.equal(boot({ deviceMemory: 8, search: "?backend=wasm" }).$("aiBackend").value, "wasm");
++  assert.equal(boot({ deviceMemory: 2, search: "?backend=auto" }).$("aiBackend").value, "auto");
++});
++await test("Run: worker gets WASM backend, lowMemory flag and a 678×1024 bitmap; original canvas untouched; success enables downloads and shows diagnostics", async () => {
++  const c = boot(); c.setCapture(2118, 3200); await openStudio(c); c.calls.getContext.length = 0;
++  c.$("aiRun").click(); await tick(20);
++  const wk = FakeWorker.last; assert.ok(wk, "worker created"); assert.match(wk.opts.type, /module/);
++  const run = wk.sent.find(m => m.type === "run");
++  assert.equal(run.backend, "wasm"); assert.equal(run.lowMemory, true); assert.equal(run.bitmap.width, 678); assert.equal(run.bitmap.height, 1024);
++  assert.equal(c.capture.width, 2118); assert.equal(c.capture.height, 3200);
++  wk.emit({ type: "ready", provider: "wasm", outputWidth: 1356, outputHeight: 2048, total: 56 });
++  wk.emit({ type: "tile", x: 0, y: 0, width: 256, height: 256, buffer: new ArrayBuffer(256 * 256 * 4) });
++  wk.emit({ type: "complete", provider: "wasm", outputWidth: 1356, outputHeight: 2048, total: 56,
++    diag: { provider: "wasm", runtime: "wasm bundle", tiles: 56, modelMs: 900, sessionMs: 700, modelBytes: 4900000, firstTileMs: 800, avgTileMs: 650, maxTileMs: 900, totalTileSeconds: 36.4, jsHeapUsedMiB: 41.2, lowMemoryOptions: true } });
++  assert.equal(c.$("aiJpg").disabled, false); assert.equal(c.$("aiPng").disabled, false);
++  assert.match(c.$("aiStatus").textContent, /complete · WASM/); assert.match(c.$("aiInfo").textContent, /original preserved/);
++  assert.match(c.$("aiDiag").textContent, /Last run: WASM.*56 tiles.*first\/avg\/max 800\/650\/900 ms/);
++  assert.equal(c.w.sessionStorage.getItem("pf_ai_run_edge"), null);
++  assert.equal(c.calls.bitmaps[0].closed, false);   // ownership was transferred to the (fake) worker, which closes it
++});
++await test("out-of-memory from the worker: stage + cause shown, size recorded, p1024 blocked, p800 selected next", async () => {
++  const c = boot(); c.setCapture(2118, 3200); await openStudio(c); c.$("aiRun").click(); await tick(20);
++  assert.equal(c.w.sessionStorage.getItem("pf_ai_run_edge"), "1024");       // run marker set while running
++  FakeWorker.last.emit({ type: "error", stage: "inference", stageLabel: "running tiles", kind: "out-of-memory", provider: "wasm", message: "memory access out of bounds" });
++  const s = c.$("aiStatus").textContent; console.log("        status: " + s);
++  assert.match(s, /failed while running tiles \(WASM\): memory access out of bounds\. The browser ran out of memory at 1024 px/);
++  assert.equal(c.w.sessionStorage.getItem("pf_ai_fail_edge"), "1024"); assert.equal(c.w.sessionStorage.getItem("pf_ai_run_edge"), null);
++  assert.equal(opts(c).find(x => x.id === "p1024").disabled, true); assert.equal(c.$("aiSize").value, "p800");
++  assert.equal(c.$("aiRun").disabled, false); assert.match(c.$("aiDiag").textContent, /Last error: \[inference \/ out-of-memory\]/);
++});
++await test("model download / integrity / runtime-import errors are reported with their own stage text", async () => {
++  for (const [stage, label, kind, msg, expect] of [
++    ["model-download", "downloading the model", "network", "Failed to fetch", /downloading the model.*Failed to fetch.*Check the connection/],
++    ["integrity", "verifying the model", "integrity", "Downloaded model failed its pinned SHA-256 integrity check.", /verifying the model.*SHA-256.*rejected and not used/],
++    ["session-create", "creating the inference session", "unknown", "no available backend found", /creating the inference session.*no available backend/]]) {
++    const c = boot(); c.setCapture(2118, 3200); await openStudio(c); c.$("aiRun").click(); await tick(20);
++    FakeWorker.last.emit({ type: "error", stage, stageLabel: label, kind, provider: "wasm", message: msg });
++    assert.match(c.$("aiStatus").textContent, expect); assert.equal(c.w.sessionStorage.getItem("pf_ai_fail_edge"), null);   // non-memory errors don't shrink sizes
++  }
++});
++await test("worker fails to start (e.g. module worker / CDN blocked): clear message, UI recovers", async () => {
++  const c = boot(); c.setCapture(2118, 3200); await openStudio(c); c.$("aiRun").click(); await tick(20);
++  FakeWorker.last.onerror({ message: "" });
++  assert.match(c.$("aiStatus").textContent, /starting the AI worker.*module workers/); assert.equal(c.$("aiRun").disabled, false); assert.equal(c.$("aiClose").disabled, false);
++});
++await test("interrupted previous run (tab killed mid-run) caps sizes on the next load and tells the user", async () => {
++  const c = boot({ seed: { pf_ai_run_edge: "1024" } }); c.setCapture(2118, 3200); await openStudio(c);
++  assert.match(c.$("aiStatus").textContent, /previous AI run did not finish.*1024 px/);
++  assert.equal(opts(c).find(x => x.id === "p1024").disabled, true); assert.equal(c.$("aiSize").value, "p800");
++});
++await test("cancel and close clear the in-progress marker and terminate the worker", async () => {
++  const c = boot(); c.setCapture(2118, 3200); await openStudio(c); c.$("aiRun").click(); await tick(20);
++  c.$("aiCancel").click(); assert.equal(c.w.sessionStorage.getItem("pf_ai_run_edge"), null); await tick(350); assert.equal(FakeWorker.last.terminated, true);
++  c.$("aiRun").click(); await tick(20); assert.equal(c.w.sessionStorage.getItem("pf_ai_run_edge"), "1024");
++  c.$("aiClose").disabled = false; c.$("aiClose").click(); assert.equal(c.w.sessionStorage.getItem("pf_ai_run_edge"), null);
++});
++await test("if memory-profile.js fails to load, AI Enhance stays disabled with an explanation (check can't be skipped)", async () => {
++  const c = boot({ withMemoryModule: false });
++  assert.equal(c.$("aiEnhance").disabled, true); assert.match(c.$("aiStatus").textContent, /memory safety module/);
++});
++await test("v0.3 pieces still present in index.html: camera, Photo Studio, export, capture hooks", async () => {
++  for (const id of ["shutter", "flip", "retake", "download", "sApply", "sJpg", "sPng", "sPanel", "pvMode", "infoBtn", "tRear", "tFront", "tRaw"]) assert.ok(html.includes('id="' + id + '"'), id);
++  for (const needle of ["CameraEngine", "CaptureEngine", "ExportEngine", "Camera Controls Engine (v0.2)", "Photo Studio worker (v0.3)", "window.PixelforgeCurrentCapture"]) assert.ok(html.includes(needle), needle);
++});
++done();
+diff --git a/tests/unit.test.mjs b/tests/unit.test.mjs
+new file mode 100644
+index 0000000..a35afa6
+--- /dev/null
++++ b/tests/unit.test.mjs
+@@ -0,0 +1,147 @@
++import assert from "node:assert/strict";
++import { createRequire } from "node:module";
++import { test, done } from "./harness.mjs";
++import * as T from "../tile-core.mjs";
++const MP = createRequire(import.meta.url)("../memory-profile.js");
++const MiB = 1048576;
++const legacyEstimate = (w, h, sw = w, sh = h) => sw * sh * 4 + w * h * 28 + 64 * MiB;   // v0.4 formula, verbatim
++const mib = b => (b / MiB).toFixed(1);
++
++console.log("Memory estimator / profiles");
++await test("itemised estimator equals the v0.4 formula for 500 random sizes (not loosened)", () => {
++  for (let i = 0; i < 500; i++) {
++    const w = 1 + Math.floor(Math.random() * 4300), h = 1 + Math.floor(Math.random() * 4300);
++    const sw = w + Math.floor(Math.random() * 3000), sh = h + Math.floor(Math.random() * 3000);
++    assert.equal(MP.estimate(w, h, sw, sh).total, legacyEstimate(w, h, sw, sh));
++    assert.equal(MP.estimate(w, h).total, legacyEstimate(w, h));
++  }
++});
++await test("budget thresholds unchanged (0/unknown, 2, 3, 4, 8 GB)", () => {
++  assert.equal(MP.budgetBytes(undefined), 128 * MiB); assert.equal(MP.budgetBytes(0.5), 128 * MiB);
++  assert.equal(MP.budgetBytes(2), 128 * MiB);         assert.equal(MP.budgetBytes(3), 128 * MiB);
++  assert.equal(MP.budgetBytes(4), 192 * MiB);         assert.equal(MP.budgetBytes(8), 256 * MiB);
++});
++await test("itel A665L case: 1059×1600 processing / 2118×3200 output (source ≈2118×3200)", () => {
++  const rejected = legacyEstimate(1059, 1600, 2118, 3200);
++  console.log("        v0.4 estimate for 1059×1600 with a 2118×3200 source = " + mib(rejected) + " MiB (budget 128.0) → rejected");
++  assert.ok(rejected > 128 * MiB);
++  // The processing copy alone fits when source == processing; so the rejection comes from the source term.
++  console.log("        same processing size when source == processing        = " + mib(legacyEstimate(1059, 1600)) + " MiB → would pass");
++  assert.ok(legacyEstimate(1059, 1600) < 128 * MiB);
++  const p = MP.plan(2118, 3200, { budget: 128 * MiB });
++  for (const o of p.options) console.log("        " + o.id.padEnd(5) + " " + o.width + "×" + o.height + " est " + mib(o.estimate.total) + " MiB " + (o.allowed ? "ALLOWED" : "blocked: " + o.reason));
++  assert.equal(p.options.find(o => o.id === "p1600").allowed, false);
++  assert.equal(p.recommendedId, "p1024");
++  assert.ok(p.options.find(o => o.id === "p1024").estimate.total <= 128 * MiB);
++});
++await test("v0.4 dead end is gone: some option stays selectable whenever any size fits", () => {
++  const p = MP.plan(2118, 3200, { budget: 128 * MiB });
++  assert.ok(p.options.filter(o => o.allowed).length >= 3);
++});
++await test("plan invariants over 2,000 random sources: allowed ⇒ within budget & canvas limit; recommended is the largest allowed", () => {
++  for (let i = 0; i < 2000; i++) {
++    const w = 64 + Math.floor(Math.random() * 6000), h = 64 + Math.floor(Math.random() * 6000);
++    const budget = [128, 192, 256][i % 3] * MiB;
++    const p = MP.plan(w, h, { budget });
++    let best = null;
++    for (const o of p.options) {
++      if (o.allowed) { assert.ok(o.estimate.total <= budget); assert.ok(!MP.exceedsCanvasLimit(o.width, o.height)); if (!best || o.width * o.height > best.width * best.height) best = o; }
++      else assert.ok(o.reason.length > 0);
++      assert.equal(o.outputWidth, o.width * 2); assert.equal(o.outputHeight, o.height * 2);
++    }
++    assert.equal(p.recommendedId, best ? best.id : null);
++  }
++});
++await test("check is never bypassed: a source too large for every profile yields no recommendation", () => {
++  const p = MP.plan(5000, 5000, { budget: 128 * MiB });
++  console.log("        5000×5000 source, smallest profile needs " + mib(p.options[0].estimate.total) + " MiB vs 128 MiB budget");
++  assert.equal(p.recommendedId, null); assert.ok(p.options.every(o => !o.allowed));
++});
++await test("canvas limit still blocks 2× outputs beyond 8192 px", () => {
++  assert.ok(MP.exceedsCanvasLimit(4097, 100)); assert.ok(!MP.exceedsCanvasLimit(4096, 4096));
++  const p = MP.plan(9000, 1000, { budget: 1024 * MiB });
++  assert.equal(p.options.find(o => o.id === "full").allowed, false);
++});
++await test("small sources collapse to a single 'full' option (no duplicate sizes)", () => {
++  const p = MP.plan(1059, 1600, { budget: 128 * MiB });
++  assert.deepEqual(p.options.map(o => o.id), ["p512", "p800", "p1024", "full"]);
++  assert.equal(p.recommendedId, "full");
++});
++await test("failure cap blocks the failed size and everything larger", () => {
++  const p = MP.plan(2118, 3200, { budget: 128 * MiB, capLongEdge: 1024 });
++  assert.equal(p.options.find(o => o.id === "p1024").allowed, false);
++  assert.equal(p.recommendedId, "p800");
++});
++await test("session failure memory + interrupted-run recovery (fake storage)", () => {
++  const s = new Map(); const st = { getItem: k => s.has(k) ? s.get(k) : null, setItem: (k, v) => s.set(k, v), removeItem: k => s.delete(k) };
++  assert.equal(MP.readFailureCap(st), Infinity);
++  MP.markRunStart(st, 1024);
++  assert.equal(MP.recoverInterruptedRun(st), 1024);        // tab died mid-run
++  assert.equal(MP.readFailureCap(st), 1024);
++  assert.equal(MP.recoverInterruptedRun(st), null);        // marker consumed
++  MP.recordFailure(st, 1600); assert.equal(MP.readFailureCap(st), 1024);   // keeps the smaller cap
++  MP.markRunStart(st, 800); MP.markRunEnd(st); assert.equal(MP.recoverInterruptedRun(st), null);   // clean finish leaves no cap change
++  const broken = { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); }, removeItem() { throw new Error("denied"); } };
++  MP.recordFailure(broken, 512); assert.equal(MP.readFailureCap(broken), Infinity);   // storage blocked → no crash
++});
++
++console.log("\nTile maths (overlap, edges, 2× output)");
++await test("1059×1600 → 9×13 = 117 tiles; each pixel covered exactly once", () => {
++  const { columns, rows, total, tiles } = T.planTiles(1059, 1600);
++  assert.deepEqual([columns, rows, total], [9, 13, 117]);
++  for (const [w, h] of [[1059, 1600], [1, 1], [128, 128], [129, 129], [127, 300], [512, 384]]) {
++    const cover = new Uint8Array(w * h);
++    for (const t of T.planTiles(w, h).tiles) for (let y = 0; y < t.coreHeight; y++) for (let x = 0; x < t.coreWidth; x++) cover[(t.coreY + y) * w + t.coreX + x]++;
++    assert.ok(cover.every(v => v === 1), w + "×" + h);
++  }
++  assert.equal(tiles.at(-1).coreWidth, 1059 - 8 * 128); assert.equal(tiles.at(-1).coreHeight, 1600 - 12 * 128);
++});
++function makeImage(w, h) { const d = new Uint8ClampedArray(w * h * 4); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = (y * w + x) * 4; d[i] = x % 251; d[i + 1] = y % 241; d[i + 2] = (x * 7 + y * 3) % 256; d[i + 3] = 255; } return d; }
++function buildPatch(img, w, h, tile) {
++  const r = T.tileRegion(tile, w, h), patch = new Uint8ClampedArray(T.PATCH * T.PATCH * 4);
++  for (let y = 0; y < r.sourceHeight; y++) for (let x = 0; x < r.sourceWidth; x++) {
++    const from = ((r.sourceY + y) * w + r.sourceX + x) * 4, to = ((r.destY + y) * T.PATCH + r.destX + x) * 4;
++    patch[to] = img[from]; patch[to + 1] = img[from + 1]; patch[to + 2] = img[from + 2]; patch[to + 3] = 255;
++  }
++  return T.padPatchEdges(patch, r);
++}
++await test("every tile patch = source sampled with clamped (edge-replicated) coordinates, incl. 1059×1600 right/bottom edges", () => {
++  for (const [w, h] of [[1059, 1600], [37, 19], [128, 128], [300, 5]]) {
++    const img = makeImage(w, h);
++    for (const tile of T.planTiles(w, h).tiles) {
++      const patch = buildPatch(img, w, h, tile);
++      for (let y = 0; y < T.PATCH; y++) for (let x = 0; x < T.PATCH; x++) {
++        const sx = Math.min(w - 1, Math.max(0, tile.coreX - T.HALO + x)), sy = Math.min(h - 1, Math.max(0, tile.coreY - T.HALO + y));
++        const a = (y * T.PATCH + x) * 4, b = (sy * w + sx) * 4;
++        if (patch[a] !== img[b] || patch[a + 1] !== img[b + 1] || patch[a + 2] !== img[b + 2] || patch[a + 3] !== 255) assert.fail("mismatch " + w + "×" + h + " tile " + tile.col + "," + tile.row + " @" + x + "," + y);
++      }
++    }
++  }
++});
++await test("toNchw layout/normalisation and buffer reuse", () => {
++  const rgba = new Uint8ClampedArray(T.PATCH * T.PATCH * 4); rgba[0] = 255; rgba[1] = 51; rgba[2] = 0;
++  const buf = new Float32Array(T.PATCH * T.PATCH * 3), out = T.toNchw(rgba, buf);
++  assert.equal(out, buf); assert.equal(out[0], 1); assert.ok(Math.abs(out[T.PATCH * T.PATCH] - 0.2) < 1e-6); assert.equal(out[2 * T.PATCH * T.PATCH], 0);
++});
++await test("downsampleCore: 2×2 box average, halo discarded, clamped, alpha 255", () => {
++  const O = T.PATCH * 4, plane = O * O, out = new Float32Array(3 * plane);
++  for (let c = 0; c < 3; c++) for (let y = 0; y < O; y++) for (let x = 0; x < O; x++) out[c * plane + y * O + x] = ((x >> 2) % 2 ? 1 : 0) * (c === 0) + (c === 1 ? 0.5 : 0) + (c === 2 ? 2 : 0);   // c2 > 1 must clamp
++  const px = T.downsampleCore(out, [1, 3, O, O], 128, 128);
++  assert.equal(px.length, 256 * 256 * 4); assert.equal(px[3], 255);
++  assert.equal(px[1], 128);                              // 0.5*255 = 127.5 → 128
++  assert.equal(px[2], 255);                              // clamped
++  assert.equal(px[0], 0); assert.equal(px[2 * 4], 255);  // pattern flips every 4 model px = 2 output px, starting at core offset 16 model-tiles (even)
++  const edge = T.downsampleCore(out, [1, 3, O, O], 37, 5); assert.equal(edge.length, 74 * 10 * 4);
++});
++await test("downsampleCore rejects a wrong model output shape with a clear message", () => {
++  assert.throws(() => T.downsampleCore(new Float32Array(1), [1, 3, 320, 320], 128, 128), /Unexpected model output shape: 1×3×320×320/);
++  assert.throws(() => T.downsampleCore(new Float32Array(1), [1, 4, 640, 640], 128, 128), /Expected 4× RGB output/);
++});
++await test("classifyFailure separates out-of-memory / network / integrity / unknown", () => {
++  assert.equal(T.classifyFailure(new RangeError("Array buffer allocation failed"), "inference").kind, "out-of-memory");
++  assert.equal(T.classifyFailure(new Error("memory access out of bounds"), "inference").kind, "out-of-memory");
++  assert.equal(T.classifyFailure(new TypeError("Failed to fetch"), "model-download").kind, "network");
++  assert.equal(T.classifyFailure(new Error("Downloaded model failed its pinned SHA-256 integrity check."), "integrity").kind, "integrity");
++  assert.equal(T.classifyFailure(new Error("something else"), "session-create").kind, "unknown");
++});
++done();
+diff --git a/tile-core.mjs b/tile-core.mjs
+new file mode 100644
+index 0000000..edeee69
+--- /dev/null
++++ b/tile-core.mjs
+@@ -0,0 +1,107 @@
++// PIXELFORGE AI v0.4.1 — tile maths shared by the AI worker and the Node tests.
++// Pure functions only (no DOM, no ONNX Runtime), so they can be tested without a browser.
++// Behaviour is intentionally identical to the v0.4 worker: 128 px core tiles, 16 px halo (overlap),
++// edge-replicated padding, 4× model output reduced to 2× by exact 2×2 box averaging.
++
++export const TILE_CORE = 128;
++export const HALO = 16;
++export const PATCH = TILE_CORE + HALO * 2;   // 160 px model input
++export const MODEL_SCALE = 4;                // Real-ESRGAN x4v3
++export const OUTPUT_SCALE = 2;               // what PIXELFORGE delivers
++
++const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
++
++/** Row-major list of core tiles covering the image exactly once. */
++export function planTiles(width, height) {
++  const columns = Math.ceil(width / TILE_CORE);
++  const rows = Math.ceil(height / TILE_CORE);
++  const tiles = [];
++  for (let row = 0; row < rows; row++) {
++    for (let col = 0; col < columns; col++) {
++      const coreX = col * TILE_CORE, coreY = row * TILE_CORE;
++      tiles.push({
++        col, row, coreX, coreY,
++        coreWidth: Math.min(TILE_CORE, width - coreX),
++        coreHeight: Math.min(TILE_CORE, height - coreY)
++      });
++    }
++  }
++  return { columns, rows, total: tiles.length, tiles };
++}
++
++/** Which source rectangle to read for a tile (core + halo, clipped to the image) and where it lands in the 160×160 patch. */
++export function tileRegion(tile, width, height) {
++  const requestX = tile.coreX - HALO, requestY = tile.coreY - HALO;
++  const sourceX = Math.max(0, requestX), sourceY = Math.max(0, requestY);
++  const sourceRight = Math.min(width, tile.coreX + tile.coreWidth + HALO);
++  const sourceBottom = Math.min(height, tile.coreY + tile.coreHeight + HALO);
++  return {
++    sourceX, sourceY,
++    sourceWidth: sourceRight - sourceX, sourceHeight: sourceBottom - sourceY,
++    destX: sourceX - requestX, destY: sourceY - requestY
++  };
++}
++
++/** Fill every patch pixel outside the drawn region by replicating the nearest edge pixel (in place). */
++export function padPatchEdges(pixels, region) {
++  const x0 = region.destX, x1 = region.destX + region.sourceWidth - 1;
++  const y0 = region.destY, y1 = region.destY + region.sourceHeight - 1;
++  for (let y = 0; y < PATCH; y++) {
++    const sy = clamp(y, y0, y1);
++    for (let x = 0; x < PATCH; x++) {
++      if (x >= x0 && x <= x1 && y >= y0 && y <= y1) continue;
++      const sx = clamp(x, x0, x1);
++      const from = (sy * PATCH + sx) * 4, to = (y * PATCH + x) * 4;
++      pixels[to] = pixels[from]; pixels[to + 1] = pixels[from + 1]; pixels[to + 2] = pixels[from + 2]; pixels[to + 3] = 255;
++    }
++  }
++  return pixels;
++}
++
++/** RGBA bytes → planar float32 NCHW in [0,1]. Pass `out` to reuse one buffer for every tile. */
++export function toNchw(rgba, out) {
++  const plane = PATCH * PATCH;
++  const tensor = out || new Float32Array(plane * 3);
++  for (let i = 0, p = 0; i < plane; i++, p += 4) {
++    tensor[i] = rgba[p] / 255;
++    tensor[plane + i] = rgba[p + 1] / 255;
++    tensor[plane * 2 + i] = rgba[p + 2] / 255;
++  }
++  return tensor;
++}
++
++/** 4× model output → 2× RGBA for the tile core only (halo discarded), by exact 2×2 box average. */
++export function downsampleCore(output, dims, coreWidth, coreHeight) {
++  const [batch, channels, outH, outW] = dims;
++  if (batch !== 1 || channels !== 3 || outW !== PATCH * MODEL_SCALE || outH !== PATCH * MODEL_SCALE) {
++    throw new Error("Unexpected model output shape: " + dims.join("×") + ". Expected 4× RGB output.");
++  }
++  const resultW = coreWidth * OUTPUT_SCALE, resultH = coreHeight * OUTPUT_SCALE;
++  const rgba = new Uint8ClampedArray(resultW * resultH * 4);
++  const channelSize = outW * outH;
++  const start = HALO * MODEL_SCALE;
++  for (let y = 0; y < resultH; y++) {
++    const sy = start + y * 2;
++    for (let x = 0; x < resultW; x++) {
++      const sx = start + x * 2;
++      const i00 = sy * outW + sx, i01 = i00 + 1, i10 = i00 + outW, i11 = i10 + 1;
++      const dest = (y * resultW + x) * 4;
++      for (let c = 0; c < 3; c++) {
++        const base = c * channelSize;
++        rgba[dest + c] = clamp((output[base + i00] + output[base + i01] + output[base + i10] + output[base + i11]) * 63.75, 0, 255);
++      }
++      rgba[dest + 3] = 255;
++    }
++  }
++  return rgba;
++}
++
++/** Turn a thrown value into { kind, message } so the UI can say what actually went wrong. */
++export function classifyFailure(error, stage) {
++  const message = error && error.message ? String(error.message) : String(error);
++  if (/out of memory|oom\b|memory access out of bounds|allocation failed|array buffer allocation|invalid array length|cannot allocate|failed to allocate|could not allocate|std::bad_alloc|WebAssembly\.Memory/i.test(message) ||
++      (error && error.name === "RangeError")) return { kind: "out-of-memory", message };
++  if (stage === "integrity") return { kind: "integrity", message };
++  if ((stage === "runtime-import" || stage === "model-download") && /failed to fetch|networkerror|load failed|HTTP \d+|dynamically imported module|importing a module script/i.test(message)) return { kind: "network", message };
++  return { kind: "unknown", message };
++}
+-- 
+2.43.0
+
