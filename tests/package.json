@@ -1,0 +1,12 @@
+{
+  "name": "pixelforge-ai-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node unit.test.mjs && node ort-wasm.test.mjs && node ui.test.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^31.2.0",
+    "onnxruntime-web": "1.30.0"
+  }
+}

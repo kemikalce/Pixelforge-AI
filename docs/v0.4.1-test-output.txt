@@ -1,0 +1,67 @@
+# Raw test output — 2026-12-12T09:56Z — Node v22.23.5, onnxruntime-web 1.30.0, jsdom
+
+## unit.test.mjs
+Memory estimator / profiles
+  PASS  itemised estimator equals the v0.4 formula for 500 random sizes (not loosened)
+  PASS  budget thresholds unchanged (0/unknown, 2, 3, 4, 8 GB)
+        v0.4 estimate for 1059×1600 with a 2118×3200 source = 135.1 MiB (budget 128.0) → rejected
+        same processing size when source == processing        = 115.7 MiB → would pass
+        p512  339×512 est 94.5 MiB ALLOWED
+        p800  530×800 est 101.2 MiB ALLOWED
+        p1024 678×1024 est 108.4 MiB ALLOWED
+        p1600 1059×1600 est 135.1 MiB blocked: Estimated 135 MiB exceeds the 128 MiB budget.
+        full  2118×3200 est 270.8 MiB blocked: Estimated 271 MiB exceeds the 128 MiB budget.
+  PASS  itel A665L case: 1059×1600 processing / 2118×3200 output (source ≈2118×3200)
+  PASS  v0.4 dead end is gone: some option stays selectable whenever any size fits
+  PASS  plan invariants over 2,000 random sources: allowed ⇒ within budget & canvas limit; recommended is the largest allowed
+        5000×5000 source, smallest profile needs 166.4 MiB vs 128 MiB budget
+  PASS  check is never bypassed: a source too large for every profile yields no recommendation
+  PASS  canvas limit still blocks 2× outputs beyond 8192 px
+  PASS  small sources collapse to a single 'full' option (no duplicate sizes)
+  PASS  failure cap blocks the failed size and everything larger
+  PASS  session failure memory + interrupted-run recovery (fake storage)
+
+Tile maths (overlap, edges, 2× output)
+  PASS  1059×1600 → 9×13 = 117 tiles; each pixel covered exactly once
+  PASS  every tile patch = source sampled with clamped (edge-replicated) coordinates, incl. 1059×1600 right/bottom edges
+  PASS  toNchw layout/normalisation and buffer reuse
+  PASS  downsampleCore: 2×2 box average, halo discarded, clamped, alpha 255
+  PASS  downsampleCore rejects a wrong model output shape with a clear message
+  PASS  classifyFailure separates out-of-memory / network / integrity / unknown
+
+16 passed, 0 failed
+
+## ort-wasm.test.mjs
+ONNX Runtime Web 1.30.0 · WASM execution provider · Node v22.23.5
+  PASS  WASM session creates with default options
+        output 2118×3200, tiles 117, mismatching bytes 0, avg tile 8.0 ms (stand-in model; NOT Real-ESRGAN speed)
+  PASS  1059×1600 → 2118×3200 (117 serial tiles) is pixel-exact vs reference, default options
+  PASS  WASM session creates with low-memory options (enableCpuMemArena/enableMemPattern off)
+        output 2118×3200, tiles 117, mismatching bytes 0, avg tile 6.8 ms (stand-in model; NOT Real-ESRGAN speed)
+  PASS  1059×1600 → 2118×3200 (117 serial tiles) is pixel-exact vs reference, low-memory options (enableCpuMemArena/enableMemPattern off)
+  PASS  odd sizes incl. 1×1, 127×129, 161×33 stay exact (partial tiles + clamped edges)
+  PASS  original input image is never modified by the pipeline
+  PASS  a model with the wrong output shape fails with a clear error (not silent garbage)
+
+7 passed, 0 failed
+
+## ui.test.mjs
+UI behaviour (jsdom, stubbed worker/canvas)
+        p512  p800  p1024  p1600(blocked)  full(blocked)  → selected p1024
+  PASS  itel-like device (2 GB class), 2118×3200 capture: p1024 recommended+selected, p1600/full disabled, Run enabled, WASM default
+  PASS  a blocked size can't be run: forcing the select to p1600 then clicking Run does not start a worker
+  PASS  capture too large for every profile: Run disabled with a plain explanation (no bypass)
+  PASS  smaller-than-1600 capture (1059×1600) offers full resolution as the recommended size
+  PASS  8 GB-class device keeps a larger budget (256 MiB) and allows 1600 px for the same capture
+  PASS  ?backend=wasm|auto overrides the default
+  PASS  Run: worker gets WASM backend, lowMemory flag and a 678×1024 bitmap; original canvas untouched; success enables downloads and shows diagnostics
+        status: AI enhancement failed while running tiles (WASM): memory access out of bounds. The browser ran out of memory at 1024 px, so that size and larger are blocked for this session. Pick a smaller size.
+  PASS  out-of-memory from the worker: stage + cause shown, size recorded, p1024 blocked, p800 selected next
+  PASS  model download / integrity / runtime-import errors are reported with their own stage text
+  PASS  worker fails to start (e.g. module worker / CDN blocked): clear message, UI recovers
+  PASS  interrupted previous run (tab killed mid-run) caps sizes on the next load and tells the user
+  PASS  cancel and close clear the in-progress marker and terminate the worker
+  PASS  if memory-profile.js fails to load, AI Enhance stays disabled with an explanation (check can't be skipped)
+  PASS  v0.3 pieces still present in index.html: camera, Photo Studio, export, capture hooks
+
+14 passed, 0 failed

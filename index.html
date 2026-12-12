@@ -102,12 +102,13 @@ input[type=range]{width:100%;accent-color:var(--brass);min-height:28px}input[typ
 .aiProgress{height:4px;background:var(--line)}#aiProgress{height:100%;width:0;background:var(--brass);transition:width .15s}.aiStatus{padding:7px 12px;font-size:.78rem;color:var(--dim);min-height:2.5em;line-height:1.45}
 .aiOptions{display:grid;grid-template-columns:1fr;gap:6px;padding:4px 12px 8px}.aiOptions label{font-size:.82rem;color:var(--dim)}.aiOptions select{padding:8px;margin-left:8px}.aiActions{display:flex;gap:8px;padding:6px 12px;flex-wrap:wrap}.aiActions .btn{padding:9px 12px;font-size:.82rem}.aiActions .btn:disabled{opacity:.4}
 #aiEstimate{font-size:.74rem;color:var(--dim);line-height:1.45}#aiEstimate.warn{color:var(--brass)}
+.aiDiagBox{font-size:.72rem;color:var(--dim)}.aiDiagBox summary{cursor:pointer;padding:4px 0}#aiDiag{white-space:pre-wrap;word-break:break-word;max-height:30vh;overflow:auto;margin:4px 0 0;font:inherit;user-select:text}
 </style>
 </head>
 <body>
 <header>
   <div class="brand">PIXEL<span>FORGE</span> AI</div>
-  <div class="ver">v0.4 AI enhancement prototype</div>
+  <div class="ver">v0.4.1 AI enhancement · low-memory profiles</div>
 </header>
 <main id="app">
   <div class="stage">
@@ -162,8 +163,11 @@ input[type=range]{width:100%;accent-color:var(--brass);min-height:28px}input[typ
   <div class="aiCmpWrap" id="aiCmpWrap"><div class="aiCmp" id="aiCmp"><canvas id="aiOriginal"></canvas><canvas id="aiResult"></canvas><button class="aiSplit" id="aiSplit" aria-label="Drag to compare original and AI enhanced"><i></i></button><span class="aiTag l">Original</span><span class="aiTag r">AI · 2×</span></div></div>
   <div class="aiProgress"><div id="aiProgress"></div></div><div class="aiStatus" id="aiStatus" role="status" aria-live="polite">AI enhancement is separate from Photo Studio filters.</div>
   <div class="aiOptions"><label for="aiSize">Processing copy
-    <select class="btn" id="aiSize"><option value="full">Full resolution</option><option value="small">Smaller copy (long edge ≤1600 px)</option></select>
-  </label><p id="aiEstimate" class="hint"></p></div>
+    <select class="btn" id="aiSize"><option value="full">Full resolution</option></select>
+  </label><label for="aiBackend">Backend
+    <select class="btn" id="aiBackend"><option value="auto">Auto (WebGPU if available, else WASM)</option><option value="wasm">WASM only</option></select>
+  </label><p id="aiEstimate" class="hint"></p>
+  <details class="aiDiagBox"><summary>Diagnostics (memory, backend, timings, errors)</summary><pre id="aiDiag"></pre></details></div>
   <div class="aiActions"><button class="btn" id="aiFit">View 1:1</button><button class="btn primary" id="aiRun">Run AI enhancement (2×)</button><button class="btn" id="aiCancel" hidden>Cancel</button><button class="btn" id="aiJpg" disabled>Download AI JPEG</button><button class="btn" id="aiPng" disabled>Download AI PNG</button></div>
 </section>
 <div id="raw" role="dialog" aria-label="Raw video test">
@@ -926,6 +930,7 @@ showMsg("Start the camera", "Tap the button and allow camera access when your br
 applyPreviewMode(); renderDiag();
 setInterval(() => { if (els.diag.style.display === "block") renderDiag(true); }, 1000);
 </script>
+<script src="./memory-profile.js"></script>
 <script src="./ai-enhancement.js"></script>
 </body>
 </html>
